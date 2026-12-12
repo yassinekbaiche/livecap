@@ -1,0 +1,136 @@
+<!doctype html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>LiveCap — vos lives YouTube, enregistrés avant suppression</title>
+<meta name="description" content="LiveCap surveille vos chaînes YouTube et télécharge leurs lives en MP3 ou MP4 dès leur lancement, via un conteneur Distrobox.">
+<style>
+  :root {
+    --bg: #101b27; --card: #1a2b3d; --line: #2b4054;
+    --ink: #f2f6fa; --body: #c3d2e0; --muted: #93a8bc;
+    --red: #d92b2b; --red-dark: #b91f1f; --teal: #1fb6b2;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; background: var(--bg); color: var(--body);
+    font-family: "Noto Sans", "Segoe UI", system-ui, sans-serif;
+    line-height: 1.6;
+  }
+  .wrap { max-width: 960px; margin: 0 auto; padding: 0 24px 64px; }
+  header { text-align: center; padding: 72px 0 8px; }
+  header img { width: 120px; height: 120px; }
+  h1 { color: var(--ink); font-size: 44px; margin: 18px 0 8px; letter-spacing: -0.5px; }
+  .tagline { color: var(--muted); font-size: 19px; margin: 0 auto; max-width: 620px; }
+  .actions { margin-top: 30px; display: flex; gap: 14px; justify-content: center; flex-wrap: wrap; }
+  .btn {
+    display: inline-block; padding: 13px 26px; border-radius: 12px;
+    text-decoration: none; font-weight: 700; font-size: 15px;
+  }
+  .btn-primary { background: var(--red); color: #fff; }
+  .btn-primary:hover { background: #e84545; }
+  .btn-ghost { border: 1px solid var(--line); color: var(--ink); background: var(--card); }
+  .btn-ghost:hover { border-color: var(--teal); }
+  h2 { color: var(--ink); font-size: 27px; margin: 56px 0 16px; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 16px; }
+  .feature {
+    background: var(--card); border: 1px solid var(--line); border-radius: 16px;
+    padding: 22px;
+  }
+  .feature .icon { display: none; } /* rendu identique partout, sans dependance aux polices emoji */
+  .feature h3 { color: var(--ink); margin: 10px 0 6px; font-size: 17px; }
+  .feature p { margin: 0; color: var(--body); font-size: 14.5px; }
+  code, pre {
+    font-family: "Noto Sans Mono", "DejaVu Sans Mono", monospace;
+  }
+  pre {
+    background: #0b141d; border: 1px solid var(--line); border-radius: 14px;
+    padding: 18px 20px; overflow-x: auto; font-size: 13.5px; color: #cfe0ee;
+  }
+  ol.steps { padding-left: 22px; }
+  ol.steps li { margin: 8px 0; }
+  .note {
+    background: var(--card); border: 1px solid var(--line); border-radius: 16px;
+    padding: 18px 22px; margin-top: 20px; font-size: 14.5px;
+  }
+  footer {
+    margin-top: 64px; padding-top: 22px; border-top: 1px solid var(--line);
+    color: var(--muted); font-size: 13.5px; text-align: center;
+  }
+  footer a { color: var(--teal); }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <img src="logo.png" alt="LiveCap">
+    <h1>LiveCap</h1>
+    <p class="tagline">Vos lives YouTube, enregistrés en MP3 ou MP4 dès leur lancement — avant qu'ils soient supprimés.</p>
+    <div class="actions">
+      <a class="btn btn-primary" href="https://github.com/yassinekbaiche/livecap/releases/latest">Télécharger l'AppImage</a>
+      <a class="btn btn-ghost" href="https://github.com/yassinekbaiche/livecap">Voir le code source</a>
+    </div>
+  </header>
+
+  <h2>Fonctionnalités</h2>
+  <div class="grid">
+    <div class="feature">
+      <div class="icon">📡</div>
+      <h3>Surveillance automatique</h3>
+      <p>Vos chaînes sont vérifiées régulièrement (intervalle réglable, jusqu'à 10 min) et les lives sont téléchargés dès leur lancement, en repartant du début.</p>
+    </div>
+    <div class="feature">
+      <div class="icon">🎧</div>
+      <h3>MP3 ou MP4</h3>
+      <p>Audio seul en MP3 (bitrate réglable) pour rester léger, ou vidéo MP4 en qualité maximale de 144p à 1080p.</p>
+    </div>
+    <div class="feature">
+      <div class="icon">⏸️</div>
+      <h3>Pause sans perdre le fil</h3>
+      <p>Mettez un téléchargement en pause et reprenez-le plus tard exactement où il s'était arrêté — jamais de redémarrage à zéro.</p>
+    </div>
+    <div class="feature">
+      <div class="icon">🔔</div>
+      <h3>Notifications</h3>
+      <p>Alerté dès qu'une chaîne passe en live pour cliquer REC, puis prévenu quand le fichier est prêt.</p>
+    </div>
+    <div class="feature">
+      <div class="icon">🗂️</div>
+      <h3>Zone de notification</h3>
+      <p>La croix réduit l'app près de l'horloge (l'enregistrement continue) ; le vrai arrêt passe par le menu clic-droit, qui stoppe aussi le conteneur.</p>
+    </div>
+    <div class="feature">
+      <div class="icon">🤖</div>
+      <h3>Conteneur isolé</h3>
+      <p>yt-dlp et ffmpeg tournent dans un conteneur Distrobox dédié : rien n'est installé en vrac sur votre système.</p>
+    </div>
+  </div>
+
+  <h2>Installation</h2>
+  <ol class="steps">
+    <li>Créez le conteneur d'outils (une seule fois) :
+      <pre>distrobox create --name tools \
+  --image registry.fedoraproject.org/fedora:latest \
+  --additional-packages "yt-dlp ffmpeg" --no-entry --yes</pre>
+    </li>
+    <li>Construisez l'AppImage depuis le code source :
+      <pre>python3.14 -m venv /tmp/livecap-venv
+/tmp/livecap-venv/bin/pip install PySide6 PyInstaller Pillow
+bash app/build_appimage.sh</pre>
+    </li>
+    <li>Lancez LiveCap, ajoutez vos chaînes dans l'onglet Réglages, et cliquez REC.</li>
+  </ol>
+
+  <div class="note">
+    <strong>Confidentialité :</strong> aucune chaîne n'est configurée par défaut dans le code.
+    Vos chaînes, réglages, historique et fichiers téléchargés restent sur votre machine —
+    ils sont exclus du dépôt (<code>.gitignore</code>).
+  </div>
+
+  <footer>
+    LiveCap — application libre sous licence MIT ·
+    <a href="https://github.com/yassinekbaiche/livecap">github.com/yassinekbaiche/livecap</a>
+  </footer>
+</div>
+</body>
+</html>
