@@ -1,0 +1,29 @@
+# Donnees locales (jamais versionnees : chaines configurees, historique, journaux)
+live_settings.json
+history.jsonl
+watcher.log
+downloaded_live_ids.txt
+recovery.log
+
+# Fichiers telecharges / temporaires
+*.mp3
+*.mp4
+*.m4a
+*.bak
+*.part
+*.ytdl
+
+# Binaires et captures locales
+*.AppImage
+recording-state.png
+
+# Scripts ponctuels locaux
+recover_tail.sh
+notify_on_finish.sh
+
+# Artefacts de build
+__pycache__/
+*.pyc
+.venv/
+build/
+dist/
