@@ -1,0 +1,34 @@
+name: Refuser les pull requests externes
+
+# Ce depot est open source (lecture/telechargement libres) mais
+# n'accepte pas les pull requests : celles ouvertes depuis un fork
+# sont fermees automatiquement, sans action du proprietaire.
+on:
+  pull_request_target:
+    types: [opened, reopened]
+
+permissions:
+  pull-requests: write
+  contents: read
+
+jobs:
+  close-fork-pr:
+    if: github.event.pull_request.head.repo.full_name != github.repository
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/github-script@v7
+        with:
+          script: |
+            const pr = context.payload.pull_request;
+            await github.rest.issues.createComment({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: pr.number,
+              body: "Merci pour ta proposition ! Ce dépôt est open source, mais les pull requests externes ne sont pas acceptées : elles sont fermées automatiquement. Pour signaler un bug ou suggérer une amélioration, ouvre plutôt une issue. Merci de ta compréhension.\n\n(This repository does not accept external pull requests — they are closed automatically. Please open an issue instead.)"
+            });
+            await github.rest.pulls.update({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              pull_number: pr.number,
+              state: "closed"
+            });
