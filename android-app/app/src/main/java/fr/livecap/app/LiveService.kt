@@ -1,0 +1,567 @@
+package fr.livecap.app
+
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.PendingIntent
+import android.app.Service
+import android.content.Context
+import android.content.Intent
+import android.content.pm.ServiceInfo
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
+import android.net.wifi.WifiManager
+import android.os.Build
+import android.os.PowerManager
+import android.provider.MediaStore
+import androidx.annotation.RequiresApi
+import androidx.core.app.NotificationCompat
+import androidx.core.app.NotificationManagerCompat
+import androidx.core.app.ServiceCompat
+import androidx.core.content.ContextCompat
+import androidx.lifecycle.LifecycleService
+import androidx.work.OneTimeWorkRequestBuilder
+import androidx.work.WorkManager
+import java.io.File
+import java.text.Normalizer
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+
+data class DownloadRequest(
+    val url: String,
+    val videoId: String,
+    val channelLabel: String,
+    val releaseTs: Long,
+    val title: String,
+    val manual: Boolean = false
+)
+
+class LiveService : LifecycleService() {
+
+    companion object {
+        const val ACTION_START = "fr.livecap.app.START"
+        const val ACTION_STOP = "fr.livecap.app.STOP"
+        const val ACTION_PAUSE = "fr.livecap.app.PAUSE"
+        const val ACTION_RESUME = "fr.livecap.app.RESUME"
+        const val ACTION_MANUAL = "fr.livecap.app.MANUAL"
+        const val ACTION_CANCEL = "fr.livecap.app.CANCEL_DOWNLOAD"
+        const val EXTRA_URL = "url"
+        private const val FG_ID = 1001
+
+        fun startIntent(context: Context): Intent =
+            Intent(context, LiveService::class.java).setAction(ACTION_START)
+
+        fun manualIntent(context: Context, url: String): Intent =
+            Intent(context, LiveService::class.java).setAction(ACTION_MANUAL)
+                .putExtra(EXTRA_URL, url)
+
+        fun controlIntent(context: Context, action: String): Intent =
+            Intent(context, LiveService::class.java).setAction(action)
+    }
+
+    @Volatile private var running = false
+    @Volatile private var downloading = false
+    @Volatile private var pausedVideoId: String? = null
+    private var pausedRequest: DownloadRequest? = null
+    private val control = DownloadControl()
+    private val activeIds = mutableSetOf<String>()
+    private var pollThread: Thread? = null
+    private val manualExecutor = Executors.newSingleThreadExecutor()
+    private var wakeLock: PowerManager.WakeLock? = null
+    private var wifiLock: WifiManager.WifiLock? = null
+    private val lastNotifUpdate = AtomicBoolean(false)
+
+    // ------------------------------------------------------------------ cycle de vie
+    override fun onCreate() {
+        super.onCreate()
+        Store.init(this)
+        createChannels()
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        when (intent?.action) {
+            ACTION_STOP -> {
+                running = false
+                control.stopRequested = true
+                LiveCapBus.update { it.copy(running = false, downloading = false, paused = false) }
+                if (!downloading) stopSelf()
+                return START_NOT_STICKY
+            }
+            ACTION_PAUSE -> {
+                control.pauseRequested = true
+                return START_STICKY
+            }
+            ACTION_CANCEL -> {
+                // Annule uniquement le telechargement en cours (la surveillance continue)
+                control.stopRequested = true
+                return START_STICKY
+            }
+            ACTION_RESUME -> {
+                control.pauseRequested = false
+                val req = pausedRequest
+                pausedVideoId = null
+                pausedRequest = null
+                LiveCapBus.update { it.copy(paused = false) }
+                if (req != null) {
+                    manualExecutor.execute { doDownload(req) }
+                }
+                return START_STICKY
+            }
+            ACTION_MANUAL -> {
+                startForegroundCompat(buildNotification("Téléchargement manuel…", ""))
+                val url = intent.getStringExtra(EXTRA_URL).orEmpty()
+                if (url.isNotBlank()) {
+                    manualExecutor.execute {
+                        val vid = Regex("(?:v=|youtu\\.be/)([\\w-]{6,})").find(url)?.groupValues?.get(1) ?: "manuel"
+                        doDownload(DownloadRequest(url, vid, "Manuel", 0, "", manual = true))
+                    }
+                }
+                return START_STICKY
+            }
+            else -> {
+                startForegroundCompat(buildNotification("Surveillance en cours", "Vérification des chaînes…"))
+                startPollLoopIfNeeded()
+                return START_STICKY
+            }
+        }
+    }
+
+    @RequiresApi(Build.VERSION_CODES.VANILLA_ICE_CREAM)
+    override fun onTimeout(startId: Int, fgsType: Int) {
+        super.onTimeout(startId, fgsType)
+        // Android 15+ : quota dataSync atteint -> on reprogramme un redemarrage propre
+        try {
+            val work = OneTimeWorkRequestBuilder<LiveCheckWorker>()
+                .setInitialDelay(30, TimeUnit.SECONDS)
+                .build()
+            WorkManager.getInstance(applicationContext).enqueue(work)
+        } catch (_: Exception) {
+        }
+        stopSelf()
+    }
+
+    override fun onDestroy() {
+        running = false
+        control.stopRequested = true
+        releaseLocks()
+        LiveCapBus.update { it.copy(running = false, downloading = false, paused = false) }
+        super.onDestroy()
+    }
+
+    // ------------------------------------------------------------------ boucle de surveillance
+    private fun startPollLoopIfNeeded() {
+        if (pollThread?.isAlive == true) return
+        running = true
+        LiveCapBus.update { it.copy(running = true) }
+        pollThread = Thread({
+            LiveCapBus.log("Surveillance démarrée (${Store.loadChannels().size} chaîne(s))", this)
+            while (running) {
+                try {
+                    pollCycle()
+                } catch (e: Exception) {
+                    LiveCapBus.log("Erreur de surveillance : ${e.message}", this)
+                }
+                val interval = Store.checkIntervalSec.coerceAtLeast(30)
+                var slept = 0
+                while (running && slept < interval) {
+                    try {
+                        Thread.sleep(1000)
+                    } catch (_: InterruptedException) {
+                        break
+                    }
+                    slept++
+                }
+            }
+            stopSelf()
+        }, "livecap-poll").apply { isDaemon = false; start() }
+    }
+
+    private fun pollCycle() {
+        val channels = Store.loadChannels()
+        for (ch in channels) {
+            if (!running) return
+            val info = try {
+                YtBridge.checkLive(Store.channelLiveUrl(ch.id))
+            } catch (e: Exception) {
+                LiveCapBus.log("Vérification ${ch.label} impossible : ${e.message}", this)
+                LiveInfo()
+            }
+            if (!info.isLive || info.id.isBlank()) {
+                if (pausedVideoId != null) {
+                    // le live en pause semble termine : on nettoie l'etat pause
+                    val still = try {
+                        YtBridge.checkLive(Store.channelLiveUrl(ch.id)).isLive
+                    } catch (_: Exception) {
+                        false
+                    }
+                    if (!still) {
+                        pausedVideoId = null
+                        pausedRequest = null
+                        control.pauseRequested = false
+                        LiveCapBus.update { it.copy(paused = false) }
+                    }
+                }
+                continue
+            }
+            if (info.id in Store.doneIds()) continue
+            val alreadyActive = synchronized(activeIds) { activeIds.contains(info.id) }
+            if (alreadyActive) continue
+            if (pausedVideoId == info.id) continue
+            doDownload(
+                DownloadRequest(
+                    url = "https://www.youtube.com/watch?v=${info.id}",
+                    videoId = info.id,
+                    channelLabel = info.channel.ifBlank { ch.label },
+                    releaseTs = info.releaseTs,
+                    title = info.title
+                )
+            )
+        }
+    }
+
+    // ------------------------------------------------------------------ telechargement
+    private fun slugify(text: String): String {
+        val nfd = Normalizer.normalize(text, Normalizer.Form.NFD)
+        val noMarks = nfd.replace(Regex("\\p{Mn}+"), "")
+        val slug = noMarks.lowercase(Locale.getDefault())
+            .replace(Regex("[^\\p{L}\\p{N}]+"), "-")
+            .trim('-')
+            .replace(Regex("-{2,}"), "-")
+            .take(48).trim('-')
+        return slug.ifBlank { "chaine" }
+    }
+
+    private fun existingStem(dir: File, videoId: String): String? {
+        val f = dir.listFiles()?.filter {
+            it.isFile() && it.name.contains(videoId) && !it.name.endsWith(".ytdl")
+        }?.maxByOrNull { it.lastModified() } ?: return null
+        var n = f.name
+        n = Regex("-Frag.*$").replace(n, "")
+        n = n.removeSuffix(".part")
+        n = Regex("\\.f\\d+\\.(mp4|m4a)$").replace(n, "")
+        n = n.substringBeforeLast(".")
+        return n.ifBlank { null }
+    }
+
+    private fun doDownload(req: DownloadRequest) {
+        synchronized(activeIds) {
+            if (!activeIds.add(req.videoId)) return
+        }
+        downloading = true
+        control.stopRequested = false
+        if (pausedVideoId != req.videoId) control.pauseRequested = false
+        acquireLocks()
+        LiveCapBus.update {
+            it.copy(
+                running = running, downloading = true, paused = false,
+                channelName = req.channelLabel, videoTitle = req.title,
+                thumbVideoId = req.videoId,
+                liveElapsedSec = if (req.releaseTs > 0) (System.currentTimeMillis() / 1000 - req.releaseTs) else 0
+            )
+        }
+        updateForeground(buildNotification("Téléchargement en cours", req.channelLabel))
+        if (!req.manual) {
+            notifyEvent(
+                req.videoId.hashCode(), "Live démarré",
+                "${req.channelLabel} : téléchargement lancé"
+            )
+        }
+        LiveCapBus.log("Live détecté : ${req.channelLabel} -> téléchargement lancé", this)
+
+        val dir = Store.downloadDir(this)
+        val startDt = if (req.releaseTs > 0) Date(req.releaseTs * 1000) else Date()
+        val datePrefix = SimpleDateFormat("yyyy-MM-dd_HH-mm", Locale.getDefault()).format(startDt)
+        val stem = existingStem(dir, req.videoId)
+            ?: "$datePrefix-${slugify(req.channelLabel)}_live_${req.videoId}"
+        val outTmpl = File(dir, "$stem.%(ext)s").absolutePath
+        LiveCapBus.update { it.copy(currentFile = "$stem…", downloadedBytes = 0, totalBytes = 0, percent = 0.0, speed = 0.0) }
+
+        var lastNotif = 0L
+        val reporter = ProgressReporter { pct, down, total, speed ->
+            val elapsed = if (req.releaseTs > 0) (System.currentTimeMillis() / 1000 - req.releaseTs) else 0
+            val downloadedDur = when {
+                req.releaseTs > 0 && pct > 0 -> (elapsed * pct / 100).toLong()
+                req.videoId.isNotBlank() -> down * 8 / 140000
+                else -> 0
+            }
+            LiveCapBus.update {
+                it.copy(
+                    downloading = true, percent = pct, downloadedBytes = down,
+                    totalBytes = total, speed = speed,
+                    downloadedDurSec = downloadedDur, liveElapsedSec = elapsed,
+                    currentFile = "$stem · ${(down / 1e6)} Mo"
+                )
+            }
+            val now = System.currentTimeMillis()
+            if (now - lastNotif > 2000) {
+                lastNotif = now
+                lastNotifUpdate.set(true)
+                updateForeground(
+                    buildNotification(
+                        "Téléchargement : ${req.channelLabel}",
+                        "${down / 1e6} Mo · ${pct.toInt()} %",
+                        percent = pct.toInt()
+                    )
+                )
+            }
+        }
+
+        val result = try {
+            YtBridge.download(req.url, outTmpl, Store.height, Store.format, control, reporter)
+        } catch (e: Exception) {
+            DownloadResult(status = "error", error = e.message ?: "erreur inconnue")
+        }
+
+        when (result.status) {
+            "done" -> {
+                val finalFile = locateFinal(dir, stem, result.filename)
+                if (finalFile != null) {
+                    val uri = copyToDownloads(finalFile, Store.format)
+                    Store.appendHistory(
+                        this,
+                        HistoryRecord(
+                            filename = finalFile.name,
+                            kind = Store.format,
+                            size = finalFile.length(),
+                            durationSec = result.durationSec,
+                            finishedAt = System.currentTimeMillis(),
+                            downloadsUri = uri,
+                            title = result.title.ifBlank { req.title }
+                        )
+                    )
+                    Store.markDone(req.videoId)
+                    if (Store.cleanup) cleanupTemps(dir, req.videoId, finalFile)
+                    LiveCapBus.log("Téléchargement terminé : ${finalFile.name}", this)
+                    notifyEvent(req.videoId.hashCode() + 1, "Téléchargement prêt", finalFile.name)
+                } else {
+                    LiveCapBus.log("Fichier introuvable après téléchargement (${result.filename})", this)
+                }
+            }
+            "paused" -> {
+                pausedVideoId = req.videoId
+                pausedRequest = req
+                LiveCapBus.update { it.copy(downloading = false, paused = true) }
+                LiveCapBus.log("Téléchargement mis en pause : ${req.videoId} (reprise possible)", this)
+                updateForeground(buildNotification("En pause", req.channelLabel))
+            }
+            "stopped" -> {
+                LiveCapBus.log("Téléchargement arrêté : fichier partiel conservé", this)
+            }
+            else -> {
+                LiveCapBus.log("Échec téléchargement ${req.videoId} : ${result.error.take(200)}", this)
+                notifyEvent(req.videoId.hashCode() + 2, "Échec du téléchargement", result.error.take(120))
+            }
+        }
+
+        downloading = false
+        LiveCapBus.update {
+            it.copy(
+                downloading = false,
+                percent = if (result.status == "done") 100.0 else it.percent,
+                speed = 0.0
+            )
+        }
+        if (running) {
+            updateForeground(buildNotification("Surveillance en cours", "Vérification des chaînes…"))
+        }
+        releaseLocks()
+        synchronized(activeIds) { activeIds.remove(req.videoId) }
+    }
+
+    private fun locateFinal(dir: File, stem: String, reported: String): File? {
+        if (reported.isNotBlank()) {
+            val f = File(reported)
+            if (f.exists()) return f
+            val byName = dir.listFiles()?.firstOrNull { it.name == f.name }
+            if (byName != null) return byName
+        }
+        return dir.listFiles()?.filter {
+            it.isFile() && it.name.startsWith(stem) && !it.name.endsWith(".part") &&
+                !it.name.contains("-Frag") && !it.name.endsWith(".ytdl")
+        }?.maxByOrNull { it.lastModified() }
+    }
+
+    private fun cleanupTemps(dir: File, videoId: String, finalFile: File) {
+        dir.listFiles()?.forEach { f ->
+            if (f.isFile && f.name.contains(videoId) && f.absolutePath != finalFile.absolutePath) {
+                try { f.delete() } catch (_: Exception) {
+                }
+            }
+        }
+    }
+
+    private fun copyToDownloads(file: File, mode: String): String? {
+        try {
+            val resolver = contentResolver
+            val isVideo = mode == "video"
+            val collection = if (isVideo) MediaStore.Video.Media.EXTERNAL_CONTENT_URI
+            else MediaStore.Audio.Media.EXTERNAL_CONTENT_URI
+            val values = android.content.ContentValues().apply {
+                put(MediaStore.MediaColumns.DISPLAY_NAME, file.name)
+                put(
+                    MediaStore.MediaColumns.MIME_TYPE,
+                    when {
+                        isVideo -> "video/mp4"
+                        file.extension.equals("mp3", true) -> "audio/mpeg"
+                        else -> "audio/mp4"
+                    }
+                )
+                put(MediaStore.MediaColumns.RELATIVE_PATH, "Download/LiveCap")
+                put(MediaStore.MediaColumns.IS_PENDING, 1)
+            }
+            val uri = resolver.insert(collection, values) ?: return null
+            resolver.openOutputStream(uri)?.use { out ->
+                file.inputStream().use { it.copyTo(out) }
+            } ?: return null
+            val done = android.content.ContentValues().apply {
+                put(MediaStore.MediaColumns.IS_PENDING, 0)
+            }
+            resolver.update(uri, done, null, null)
+            return uri.toString()
+        } catch (e: Exception) {
+            LiveCapBus.log("Copie vers Téléchargements impossible : ${e.message} (fichier conservé dans le dossier de l'app)", this)
+            return null
+        }
+    }
+
+    // ------------------------------------------------------------------ verrous + notifications
+    private fun acquireLocks() {
+        try {
+            val pm = getSystemService(POWER_SERVICE) as PowerManager
+            if (wakeLock?.isHeld != true) {
+                wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "LiveCap:download")
+                    .apply { setReferenceCounted(false); acquire() }
+            }
+        } catch (_: Exception) {
+        }
+        try {
+            val wm = applicationContext.getSystemService(WIFI_SERVICE) as WifiManager
+            @Suppress("DEPRECATION")
+            if (wifiLock?.isHeld != true) {
+                wifiLock = wm.createWifiLock(WifiManager.WIFI_MODE_FULL_LOW_LATENCY, "LiveCap:wifi")
+                    .apply { setReferenceCounted(false); acquire() }
+            }
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun releaseLocks() {
+        try {
+            if (wakeLock?.isHeld == true) wakeLock?.release()
+        } catch (_: Exception) {
+        }
+        try {
+            @Suppress("DEPRECATION")
+            if (wifiLock?.isHeld == true) wifiLock?.release()
+        } catch (_: Exception) {
+        }
+        wakeLock = null
+        wifiLock = null
+    }
+
+    private fun createChannels() {
+        val nm = NotificationManagerCompat.from(this)
+        nm.createNotificationChannel(
+            NotificationChannel("service", "Surveillance", android.app.NotificationManager.IMPORTANCE_LOW)
+        )
+        nm.createNotificationChannel(
+            NotificationChannel("events", "Événements", android.app.NotificationManager.IMPORTANCE_DEFAULT)
+        )
+    }
+
+    private fun openAppIntent(): PendingIntent {
+        val i = Intent(this, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+        }
+        return PendingIntent.getActivity(this, 0, i, PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
+    }
+
+    private fun buildNotification(title: String, text: String, percent: Int = -1): Notification {
+        val stopIntent = PendingIntent.getService(
+            this, 1,
+            Intent(this, LiveService::class.java).setAction(ACTION_STOP),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
+        val builder = NotificationCompat.Builder(this, "service")
+            .setSmallIcon(R.drawable.ic_stat_livecap)
+            .setContentTitle(title)
+            .setContentText(text)
+            .setOngoing(true)
+            .setContentIntent(openAppIntent())
+            .addAction(0, "Arrêter", stopIntent)
+        if (percent >= 0) {
+            builder.setProgress(100, percent.coerceIn(0, 100), false)
+        }
+        return builder.build()
+    }
+
+    private fun startForegroundCompat(notification: Notification) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            ServiceCompat.startForeground(
+                this, FG_ID, notification,
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
+            )
+        } else {
+            startForeground(FG_ID, notification)
+        }
+    }
+
+    private fun updateForeground(notification: Notification) {
+        try {
+            NotificationManagerCompat.from(this).notify(FG_ID, notification)
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun notifyEvent(id: Int, title: String, text: String) {
+        if (!Store.liveNotify) return
+        try {
+            val n = NotificationCompat.Builder(this, "events")
+                .setSmallIcon(R.drawable.ic_stat_livecap)
+                .setContentTitle(title)
+                .setContentText(text)
+                .setStyle(NotificationCompat.BigTextStyle().bigText(text))
+                .setContentIntent(openAppIntent())
+                .setAutoCancel(true)
+                .build()
+            NotificationManagerCompat.from(this).notify(id, n)
+        } catch (_: Exception) {
+        }
+    }
+}
+
+class BootReceiver : android.content.BroadcastReceiver() {
+    override fun onReceive(context: Context, intent: Intent?) {
+        Store.init(context)
+        if (!Store.autoWatch) return
+        try {
+            ContextCompat.startForegroundService(context, LiveService.startIntent(context))
+        } catch (_: Exception) {
+            try {
+                val work = OneTimeWorkRequestBuilder<LiveCheckWorker>()
+                    .setInitialDelay(1, TimeUnit.MINUTES)
+                    .build()
+                WorkManager.getInstance(context).enqueue(work)
+            } catch (_: Exception) {
+            }
+        }
+    }
+}
+
+class LiveCheckWorker(appContext: Context, params: androidx.work.WorkerParameters) :
+    androidx.work.CoroutineWorker(appContext, params) {
+
+    override suspend fun doWork(): Result {
+        Store.init(applicationContext)
+        if (!Store.autoWatch) return Result.success()
+        return try {
+            ContextCompat.startForegroundService(applicationContext, LiveService.startIntent(applicationContext))
+            Result.success()
+        } catch (_: Exception) {
+            Result.retry()
+        }
+    }
+}

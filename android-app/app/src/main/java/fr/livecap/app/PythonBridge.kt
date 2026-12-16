@@ -1,0 +1,78 @@
+package fr.livecap.app
+
+import com.chaquo.python.Python
+import org.json.JSONObject
+
+data class LiveInfo(
+    val isLive: Boolean = false,
+    val id: String = "",
+    val channel: String = "",
+    val releaseTs: Long = 0,
+    val title: String = ""
+)
+
+data class DownloadResult(
+    val status: String = "error", // done | paused | stopped | error
+    val filename: String = "",
+    val durationSec: Long? = null,
+    val title: String = "",
+    val error: String = ""
+)
+
+class DownloadControl {
+    @Volatile var pauseRequested = false
+    @Volatile var stopRequested = false
+    fun isPauseRequested(): Boolean = pauseRequested
+    fun isStopRequested(): Boolean = stopRequested
+}
+
+class ProgressReporter(
+    private val cb: (percent: Double, downloaded: Long, total: Long, speed: Double) -> Unit
+) {
+    fun onProgress(percent: Double, downloaded: Long, total: Long, speed: Double) {
+        cb(percent, downloaded, total, speed)
+    }
+}
+
+/** Tous les appels Python sont serialises sur un seul verrou. */
+object YtBridge {
+    private val lock = Any()
+
+    fun checkLive(url: String): LiveInfo {
+        synchronized(lock) {
+            val raw = Python.getInstance().getModule("yt")
+                .callAttr("check_live", url).toString()
+            val o = JSONObject(raw)
+            return LiveInfo(
+                isLive = o.optBoolean("is_live"),
+                id = o.optString("id"),
+                channel = o.optString("channel"),
+                releaseTs = o.optLong("release_ts"),
+                title = o.optString("title")
+            )
+        }
+    }
+
+    fun download(
+        url: String,
+        outTmpl: String,
+        height: Int,
+        mode: String,
+        control: DownloadControl,
+        reporter: ProgressReporter
+    ): DownloadResult {
+        synchronized(lock) {
+            val raw = Python.getInstance().getModule("yt")
+                .callAttr("download", url, outTmpl, height, mode, reporter, control)
+                .toString()
+            val o = JSONObject(raw)
+            return DownloadResult(
+                status = o.optString("status", "error"),
+                filename = o.optString("filename"),
+                durationSec = if (o.has("duration") && !o.isNull("duration")) o.optLong("duration") else null,
+                title = o.optString("title"),
+                error = o.optString("error")
+            )
+        }
+    }
+}

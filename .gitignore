@@ -15,6 +15,7 @@ recovery.log
 
 # Binaires et captures locales
 *.AppImage
+*.apk
 recording-state.png
 
 # Scripts ponctuels locaux
