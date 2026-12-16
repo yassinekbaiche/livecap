@@ -65,15 +65,21 @@
   <header>
     <img src="logo.png" alt="LiveCap">
     <h1>LiveCap</h1>
-    <p class="tagline">Vos lives YouTube, enregistrés en MP3 ou MP4 dès leur lancement — avant qu'ils soient supprimés.</p>
+    <p class="tagline">Vos lives YouTube, enregistrés en MP3 ou MP4 dès leur lancement — sur PC et sur Android, avant qu'ils soient supprimés.</p>
     <div class="actions">
-      <a class="btn btn-primary" href="https://github.com/yassinekbaiche/livecap/releases/latest">Télécharger l'AppImage</a>
+      <a class="btn btn-primary" href="https://github.com/yassinekbaiche/livecap/releases/download/v1.0.0/LiveCap.apk">Télécharger pour Android (APK)</a>
+      <a class="btn btn-ghost" href="https://github.com/yassinekbaiche/livecap/releases/download/v1.0.0/LiveCap.AppImage">Télécharger pour PC (AppImage)</a>
       <a class="btn btn-ghost" href="https://github.com/yassinekbaiche/livecap">Voir le code source</a>
     </div>
   </header>
 
   <h2>Fonctionnalités</h2>
   <div class="grid">
+    <div class="feature">
+      <div class="icon">📱</div>
+      <h3>Sur PC et sur Android</h3>
+      <p>Même surveillance sur Linux (AppImage, via conteneur Distrobox) et sur Android (APK native, service au premier plan qui continue écran éteint).</p>
+    </div>
     <div class="feature">
       <div class="icon">📡</div>
       <h3>Surveillance automatique</h3>
@@ -119,6 +125,14 @@
 bash app/build_appimage.sh</pre>
     </li>
     <li>Lancez LiveCap, ajoutez vos chaînes dans l'onglet Réglages, et cliquez REC.</li>
+  </ol>
+
+  <h3 style="color: var(--ink); margin-top: 28px;">Sur Android</h3>
+  <ol class="steps">
+    <li>Téléchargez <strong>LiveCap.apk</strong> ci-dessus et installez-le (autorisez l'installation depuis le navigateur/fichiers si demandé).</li>
+    <li>Ajoutez vos chaînes dans l'onglet **Réglages**, puis cliquez REC — ou activez le démarrage automatique de la surveillance.</li>
+    <li>Pour les téléchargements longs écran éteint : autorisez **Batterie illimitée** pour LiveCap dans les réglages Android.</li>
+    <li>Les fichiers terminés se retrouvent dans Téléchargements/LiveCap, et dans l'onglet Téléchargements de l'app.</li>
   </ol>
 
   <div class="note">
