@@ -1,5 +1,7 @@
 import json
+import re
 import time
+import urllib.request
 
 import yt_dlp
 
@@ -31,15 +33,38 @@ def check_live(url):
             release_ts = int(info.get("release_timestamp") or 0)
         except (TypeError, ValueError):
             release_ts = 0
+        channel = info.get("channel") or info.get("uploader") or ""
+        if not channel:
+            # extraction hors-ligne : le nom peut etre dans la 1re entree
+            for entry in info.get("entries") or []:
+                if entry and (entry.get("channel") or entry.get("uploader")):
+                    channel = entry.get("channel") or entry.get("uploader")
+                    break
         return json.dumps({
             "is_live": bool(info.get("is_live")),
             "id": info.get("id") or "",
-            "channel": info.get("channel") or info.get("uploader") or "",
+            "channel": channel,
             "release_ts": release_ts,
             "title": info.get("title") or "",
         })
     except Exception as e:
-        return json.dumps({"is_live": False, "error": str(e)})
+        # Hors ligne : yt-dlp refuse l'URL /live, on recupere le nom dans le
+        # titre de la page de la chaine (utile pour l'affichage dans l'app).
+        channel = ""
+        base = url.rstrip("/")
+        if base.endswith("/live"):
+            try:
+                req = urllib.request.Request(
+                    base[: -len("/live")],
+                    headers={"User-Agent": "Mozilla/5.0"},
+                )
+                html = urllib.request.urlopen(req, timeout=20).read().decode("utf-8", "ignore")
+                m = re.search(r"<title>([^<]+) - YouTube</title>", html)
+                if m:
+                    channel = m.group(1).strip()
+            except Exception:
+                pass
+        return json.dumps({"is_live": False, "channel": channel, "error": str(e)})
 
 
 def download(url, outtmpl, height, mode, reporter=None, control=None):

@@ -46,6 +46,7 @@ import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
@@ -67,6 +68,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -85,6 +87,7 @@ import androidx.core.content.FileProvider
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.net.HttpURLConnection
@@ -370,8 +373,10 @@ private fun SurveillanceTab(onOpenSettings: () -> Unit = {}) {
                             }
                             Spacer(Modifier.width(10.dp))
                         }
-                        Text(channelLabel, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
-                        if (channels.isEmpty()) {
+                        if (channels.isNotEmpty()) {
+                            Text(channelLabel, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
+                        } else {
+                            Spacer(Modifier.weight(1f))
                             OutlinedButton(onClick = onOpenSettings) { Text("Ajouter une chaîne") }
                         }
                         if (thumb != null) {
@@ -438,8 +443,22 @@ private fun SurveillanceTab(onOpenSettings: () -> Unit = {}) {
             var height by remember { mutableIntStateOf(Store.height) }
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text("Format", fontWeight = FontWeight.Bold)
-                FilterChip(selected = fmt == "audio", onClick = { fmt = "audio"; Store.format = "audio" }, label = { Text("Audio") })
-                FilterChip(selected = fmt == "video", onClick = { fmt = "video"; Store.format = "video" }, label = { Text("Vidéo MP4") })
+                FilterChip(
+                    selected = fmt == "audio", onClick = { fmt = "audio"; Store.format = "audio" },
+                    label = { Text("Audio") },
+                    colors = FilterChipDefaults.filterChipColors(
+                        selectedContainerColor = MaterialTheme.colorScheme.primary,
+                        selectedLabelColor = Color.White
+                    )
+                )
+                FilterChip(
+                    selected = fmt == "video", onClick = { fmt = "video"; Store.format = "video" },
+                    label = { Text("Vidéo MP4") },
+                    colors = FilterChipDefaults.filterChipColors(
+                        selectedContainerColor = MaterialTheme.colorScheme.primary,
+                        selectedLabelColor = Color.White
+                    )
+                )
                 if (fmt == "video") {
                     Text("Qualité max :", fontSize = 13.sp)
                 }
@@ -450,7 +469,11 @@ private fun SurveillanceTab(onOpenSettings: () -> Unit = {}) {
                         FilterChip(
                             selected = height == h,
                             onClick = { height = h; Store.height = h },
-                            label = { Text("${h}p") }
+                            label = { Text("${h}p") },
+                            colors = FilterChipDefaults.filterChipColors(
+                                selectedContainerColor = MaterialTheme.colorScheme.primary,
+                                selectedLabelColor = Color.White
+                            )
                         )
                     }
                 }
@@ -652,6 +675,7 @@ private fun deleteRecord(context: Context, rec: HistoryRecord) {
 private fun SettingsTab() {
     val context = LocalContext.current
     var channels by remember { mutableStateOf(Store.loadChannels()) }
+    val scope = rememberCoroutineScope()
     var newChannel by remember { mutableStateOf("") }
     var autoWatch by remember { mutableStateOf(Store.autoWatch) }
     var liveNotify by remember { mutableStateOf(Store.liveNotify) }
@@ -752,6 +776,21 @@ private fun SettingsTab() {
                             Store.saveChannels(channels)
                             newChannel = ""
                             LiveCapBus.log("Chaîne ajoutée : $label", context)
+                            scope.launch {
+                                val fetched = withContext(Dispatchers.IO) {
+                                    try {
+                                        YtBridge.checkLive(Store.channelLiveUrl(raw)).channel
+                                    } catch (_: Exception) {
+                                        ""
+                                    }
+                                }
+                                if (fetched.isNotBlank()) {
+                                    channels = channels.map {
+                                        if (it.id == raw) it.copy(label = fetched) else it
+                                    }.toMutableList()
+                                    Store.saveChannels(channels)
+                                }
+                            }
                         }
                     }
                 ) { Text("Ajouter") }
