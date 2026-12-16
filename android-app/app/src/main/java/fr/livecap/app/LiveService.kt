@@ -114,10 +114,7 @@ class LiveService : LifecycleService() {
                 startForegroundCompat(buildNotification("Téléchargement manuel…", ""))
                 val url = intent.getStringExtra(EXTRA_URL).orEmpty()
                 if (url.isNotBlank()) {
-                    manualExecutor.execute {
-                        val vid = Regex("(?:v=|youtu\\.be/)([\\w-]{6,})").find(url)?.groupValues?.get(1) ?: "manuel"
-                        doDownload(DownloadRequest(url, vid, "Manuel", 0, "", manual = true))
-                    }
+                    manualExecutor.execute { handleManual(url) }
                 }
                 return START_STICKY
             }
@@ -246,6 +243,39 @@ class LiveService : LifecycleService() {
         return n.ifBlank { null }
     }
 
+    private fun handleManual(rawUrl: String) {
+        val url = rawUrl.trim()
+        val isVideoLink = url.contains("watch?v=") || url.contains("youtu.be/")
+        if (isVideoLink) {
+            val vid = Regex("(?:v=|youtu\\.be/)([\\w-]{6,})").find(url)?.groupValues?.get(1) ?: "manuel"
+            doDownload(DownloadRequest(url, vid, "Manuel", 0, "", manual = true))
+            return
+        }
+        // Lien de chaine : on cherche son live en cours
+        val liveUrl = Store.channelLiveUrl(url)
+        val info = try {
+            YtBridge.checkLive(liveUrl)
+        } catch (_: Exception) {
+            LiveInfo()
+        }
+        if (info.isLive && info.id.isNotBlank()) {
+            doDownload(
+                DownloadRequest(
+                    url = "https://www.youtube.com/watch?v=${info.id}",
+                    videoId = info.id,
+                    channelLabel = info.channel.ifBlank { "Manuel" },
+                    releaseTs = info.releaseTs,
+                    title = info.title,
+                    manual = true
+                )
+            )
+        } else {
+            LiveCapBus.log("Chaîne hors ligne pour le moment : rien à télécharger", this)
+            notifyEvent(3001, "Chaîne hors ligne", "Aucun live en cours sur ce lien pour le moment.")
+            if (!running) stopSelf()
+        }
+    }
+
     private fun doDownload(req: DownloadRequest) {
         synchronized(activeIds) {
             if (!activeIds.add(req.videoId)) return
@@ -256,7 +286,7 @@ class LiveService : LifecycleService() {
         acquireLocks()
         LiveCapBus.update {
             it.copy(
-                running = running, downloading = true, paused = false,
+                running = true, downloading = true, paused = false,
                 channelName = req.channelLabel, videoTitle = req.title,
                 thumbVideoId = req.videoId,
                 liveElapsedSec = if (req.releaseTs > 0) (System.currentTimeMillis() / 1000 - req.releaseTs) else 0
@@ -366,6 +396,8 @@ class LiveService : LifecycleService() {
         }
         if (running) {
             updateForeground(buildNotification("Surveillance en cours", "Vérification des chaînes…"))
+        } else if (req.manual) {
+            stopSelf()
         }
         releaseLocks()
         synchronized(activeIds) { activeIds.remove(req.videoId) }

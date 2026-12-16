@@ -13,6 +13,7 @@ import android.provider.Settings
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -26,6 +27,9 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.wrapContentWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -48,8 +52,8 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
+import androidx.compose.material3.ScrollableTabRow
 import androidx.compose.material3.Tab
-import androidx.compose.material3.TabRow
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.darkColorScheme
@@ -99,6 +103,7 @@ private val Green = Color(0xFF1E9E57)
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        enableEdgeToEdge()
         Store.init(this)
         if (Store.autoWatch && Store.loadChannels().isNotEmpty()) {
             try {
@@ -156,6 +161,40 @@ private fun rememberBitmap(url: String?): Bitmap? {
 }
 
 @Composable
+private fun rememberChannelAvatar(channelId: String?): Bitmap? {
+    val state = produceState<Bitmap?>(initialValue = null, channelId) {
+        value = withContext(Dispatchers.IO) {
+            if (channelId.isNullOrBlank()) {
+                null
+            } else {
+                try {
+                    val pageUrl = Store.channelLiveUrl(channelId).removeSuffix("/live")
+                    val html = (URL(pageUrl).openConnection() as HttpURLConnection).apply {
+                        setRequestProperty("User-Agent", "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/120 Safari/537.36")
+                        connectTimeout = 15000
+                        readTimeout = 20000
+                    }.inputStream.bufferedReader().use { it.readText() }
+                    val urls = Regex("""https://yt3\.googleusercontent\.com/[A-Za-z0-9_=\-]+""")
+                        .findAll(html).map { it.value }.toList()
+                    val chosen = urls.firstOrNull { it.contains("=s160") } ?: urls.firstOrNull()
+                    if (chosen == null) null else try {
+                        (URL(chosen).openConnection() as HttpURLConnection).apply {
+                            connectTimeout = 15000
+                            readTimeout = 20000
+                        }.inputStream.use { BitmapFactory.decodeStream(it) }
+                    } catch (_: Exception) {
+                        null
+                    }
+                } catch (_: Exception) {
+                    null
+                }
+            }
+        }
+    }
+    return state.value
+}
+
+@Composable
 private fun LiveCapRoot() {
     val context = LocalContext.current
     val prefs = remember { context.getSharedPreferences("livecap", Context.MODE_PRIVATE) }
@@ -167,7 +206,10 @@ private fun LiveCapRoot() {
     }
     MaterialTheme(colorScheme = scheme) {
         Surface(modifier = Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
-            Column(modifier = Modifier.fillMaxSize().padding(horizontal = 16.dp, vertical = 10.dp)) {
+            Column(
+                modifier = Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding()
+                    .padding(horizontal = 16.dp, vertical = 10.dp)
+            ) {
                 Header(dark = dark, onToggleTheme = {
                     dark = !dark
                     prefs.edit().putBoolean("theme_dark", dark).apply()
@@ -175,14 +217,18 @@ private fun LiveCapRoot() {
                 Spacer(Modifier.height(8.dp))
                 var tab by remember { mutableIntStateOf(0) }
                 val labels = listOf("Surveillance", "Téléchargements", "Réglages", "Journal")
-                TabRow(selectedTabIndex = tab) {
+                ScrollableTabRow(selectedTabIndex = tab, edgePadding = 8.dp) {
                     labels.forEachIndexed { i, text ->
-                        Tab(selected = tab == i, onClick = { tab = i }, text = { Text(text, fontSize = 13.sp) })
+                        Tab(
+                            selected = tab == i, onClick = { tab = i },
+                            modifier = Modifier.wrapContentWidth(),
+                            text = { Text(text, fontSize = 13.sp, maxLines = 1) }
+                        )
                     }
                 }
                 Spacer(Modifier.height(10.dp))
                 when (tab) {
-                    0 -> SurveillanceTab()
+                    0 -> SurveillanceTab(onOpenSettings = { tab = 2 })
                     1 -> DownloadsTab()
                     2 -> SettingsTab()
                     else -> JournalTab()
@@ -233,7 +279,7 @@ private fun CardBox(content: @Composable () -> Unit) {
 }
 
 @Composable
-private fun SurveillanceTab() {
+private fun SurveillanceTab(onOpenSettings: () -> Unit = {}) {
     val context = LocalContext.current
     val state by LiveCapBus.state.collectAsState()
     var showStopConfirm by remember { mutableStateOf(false) }
@@ -261,6 +307,7 @@ private fun SurveillanceTab() {
         "https://i.ytimg.com/vi/${state.thumbVideoId}/maxresdefault.jpg"
     } else null
     val thumb = rememberBitmap(thumbUrl)
+    val avatar = rememberChannelAvatar(channels.firstOrNull()?.id)
 
     Column(
         modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()),
@@ -303,7 +350,30 @@ private fun SurveillanceTab() {
                 Spacer(Modifier.width(16.dp))
                 Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
+                        if (channels.isNotEmpty()) {
+                            if (avatar != null) {
+                                Image(
+                                    bitmap = avatar.asImageBitmap(), contentDescription = "Logo de la chaîne",
+                                    modifier = Modifier.size(40.dp).clip(CircleShape),
+                                    contentScale = ContentScale.Crop
+                                )
+                            } else {
+                                Box(
+                                    modifier = Modifier.size(40.dp).clip(CircleShape).background(Color(0xFF14919B)),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    val initials = channelLabel.split(Regex("\\s+"))
+                                        .filter { it.isNotBlank() }.take(2)
+                                        .joinToString("") { it.first().uppercase() }.ifBlank { "?" }
+                                    Text(initials, color = Color.White, fontWeight = FontWeight.ExtraBold, fontSize = 15.sp)
+                                }
+                            }
+                            Spacer(Modifier.width(10.dp))
+                        }
                         Text(channelLabel, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
+                        if (channels.isEmpty()) {
+                            OutlinedButton(onClick = onOpenSettings) { Text("Ajouter une chaîne") }
+                        }
                         if (thumb != null) {
                             Image(
                                 bitmap = thumb.asImageBitmap(), contentDescription = "Miniature du live",
@@ -391,7 +461,7 @@ private fun SurveillanceTab() {
 
         CardBox {
             Text("Télécharger un lien précis", fontWeight = FontWeight.Bold)
-            Text("Colle le lien d'un live ou d'une vidéo YouTube.", fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Text("Colle le lien d'un live, d'une vidéo ou d'une chaîne YouTube.", fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
                 OutlinedTextField(
                     value = urlText, onValueChange = { urlText = it },
