@@ -322,7 +322,7 @@ class LiveService : LifecycleService() {
                     downloading = true, percent = pct, downloadedBytes = down,
                     totalBytes = total, speed = speed,
                     downloadedDurSec = downloadedDur, liveElapsedSec = elapsed,
-                    currentFile = "$stem · ${(down / 1e6)} Mo"
+                    currentFile = stem
                 )
             }
             val now = System.currentTimeMillis()
@@ -332,7 +332,7 @@ class LiveService : LifecycleService() {
                 updateForeground(
                     buildNotification(
                         "Téléchargement : ${req.channelLabel}",
-                        "${down / 1e6} Mo · ${pct.toInt()} %",
+                        "${"%.1f".format(down / 1e6)} Mo · ${pct.toInt()} %",
                         percent = pct.toInt()
                     )
                 )
@@ -429,8 +429,7 @@ class LiveService : LifecycleService() {
         try {
             val resolver = contentResolver
             val isVideo = mode == "video"
-            val collection = if (isVideo) MediaStore.Video.Media.EXTERNAL_CONTENT_URI
-            else MediaStore.Audio.Media.EXTERNAL_CONTENT_URI
+            val collection = MediaStore.Downloads.EXTERNAL_CONTENT_URI
             val values = android.content.ContentValues().apply {
                 put(MediaStore.MediaColumns.DISPLAY_NAME, file.name)
                 put(

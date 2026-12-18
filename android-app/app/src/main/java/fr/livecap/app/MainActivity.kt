@@ -80,12 +80,17 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
+import androidx.work.ExistingPeriodicWorkPolicy
+import androidx.work.PeriodicWorkRequestBuilder
+import androidx.work.WorkManager
+import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -113,6 +118,20 @@ class MainActivity : ComponentActivity() {
                 ContextCompat.startForegroundService(this, LiveService.startIntent(this))
             } catch (_: Exception) {
             }
+        }
+        // Filet de securite : si Android tue l'app (batterie), un controle
+        // periodique relance la surveillance quand elle est demandee.
+        try {
+            val req = PeriodicWorkRequestBuilder<LiveCheckWorker>(15, TimeUnit.MINUTES).build()
+            WorkManager.getInstance(this).enqueueUniquePeriodicWork(
+                "livecap-watchdog", ExistingPeriodicWorkPolicy.KEEP, req
+            )
+        } catch (_: Exception) {
+        }
+        if (Build.VERSION.SDK_INT >= 33 &&
+            checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+        ) {
+            requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 42)
         }
         setContent { LiveCapRoot() }
     }
@@ -374,17 +393,14 @@ private fun SurveillanceTab(onOpenSettings: () -> Unit = {}) {
                             Spacer(Modifier.width(10.dp))
                         }
                         if (channels.isNotEmpty()) {
-                            Text(channelLabel, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
+                            Text(
+                                channelLabel, fontWeight = FontWeight.Bold,
+                                modifier = Modifier.weight(1f), maxLines = 2,
+                                overflow = TextOverflow.Ellipsis
+                            )
                         } else {
                             Spacer(Modifier.weight(1f))
                             OutlinedButton(onClick = onOpenSettings) { Text("Ajouter une chaîne") }
-                        }
-                        if (thumb != null) {
-                            Image(
-                                bitmap = thumb.asImageBitmap(), contentDescription = "Miniature du live",
-                                modifier = Modifier.width(112.dp).height(54.dp).clip(RoundedCornerShape(10.dp)),
-                                contentScale = ContentScale.Crop
-                            )
                         }
                     }
                     Text(
@@ -404,6 +420,13 @@ private fun SurveillanceTab(onOpenSettings: () -> Unit = {}) {
                         },
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
+                    if (thumb != null) {
+                        Image(
+                            bitmap = thumb.asImageBitmap(), contentDescription = "Miniature du live",
+                            modifier = Modifier.fillMaxWidth().height(105.dp).clip(RoundedCornerShape(12.dp)),
+                            contentScale = ContentScale.Crop
+                        )
+                    }
                     if (state.downloading) {
                         val pct = state.percent
                         if (state.totalBytes > 0) {
@@ -426,7 +449,7 @@ private fun SurveillanceTab(onOpenSettings: () -> Unit = {}) {
                             else -> ""
                         }
                         Text(
-                            "${state.currentFile} · ${"%.1f".format(state.downloadedBytes / 1e6)} Mo · " +
+                            "${"%.1f".format(state.downloadedBytes / 1e6)} Mo · " +
                                 "${fmtDuration(state.downloadedDurSec)} téléchargées" +
                                 (if (state.liveElapsedSec > 0) " / ${fmtDuration(state.liveElapsedSec)} en live" else "") +
                                 (if (state.totalBytes > 0) " (${pct.toInt()} %)" else "") +
@@ -555,6 +578,19 @@ private fun DownloadsTab() {
 
     Column(modifier = Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(10.dp)) {
         Text("Fichiers terminés dans Téléchargements/LiveCap", fontWeight = FontWeight.Bold)
+        if (state.downloading) {
+            CardBox {
+                Text("En cours de téléchargement", fontWeight = FontWeight.Bold)
+                Text(
+                    "Dossier temporaire : ${Store.downloadDir(context).absolutePath}",
+                    fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Text(
+                    "Le fichier sera copié dans Téléchargements/LiveCap à la fin du téléchargement.",
+                    fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+        }
         if (history.isEmpty()) {
             CardBox {
                 Text("Aucun téléchargement terminé pour le moment.")
