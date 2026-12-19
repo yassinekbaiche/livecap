@@ -500,10 +500,15 @@ class LiveService : LifecycleService() {
     private fun createChannels() {
         val nm = NotificationManagerCompat.from(this)
         nm.createNotificationChannel(
-            NotificationChannel("service", "Surveillance", android.app.NotificationManager.IMPORTANCE_LOW)
+            NotificationChannel("service", "Surveillance", android.app.NotificationManager.IMPORTANCE_LOW).apply {
+                description = "Surveillance des chaînes et progression des téléchargements"
+                setShowBadge(false)
+            }
         )
         nm.createNotificationChannel(
-            NotificationChannel("events", "Événements", android.app.NotificationManager.IMPORTANCE_DEFAULT)
+            NotificationChannel("events", "Événements", android.app.NotificationManager.IMPORTANCE_DEFAULT).apply {
+                description = "Détection de live, téléchargement terminé ou échoué"
+            }
         )
     }
 
@@ -525,10 +530,13 @@ class LiveService : LifecycleService() {
             .setContentTitle(title)
             .setContentText(text)
             .setOngoing(true)
+            .setOnlyAlertOnce(true)
             .setContentIntent(openAppIntent())
             .addAction(0, "Arrêter", stopIntent)
         if (percent >= 0) {
             builder.setProgress(100, percent.coerceIn(0, 100), false)
+        } else {
+            builder.setProgress(0, 0, true)
         }
         return builder.build()
     }
@@ -559,6 +567,7 @@ class LiveService : LifecycleService() {
                 .setContentTitle(title)
                 .setContentText(text)
                 .setStyle(NotificationCompat.BigTextStyle().bigText(text))
+                .setPriority(NotificationCompat.PRIORITY_DEFAULT)
                 .setContentIntent(openAppIntent())
                 .setAutoCancel(true)
                 .build()

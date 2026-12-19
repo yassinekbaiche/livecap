@@ -36,6 +36,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -61,9 +62,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -80,14 +79,20 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLifecycleOwner
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
-import androidx.lifecycle.Lifecycle
-import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LifecycleResumeEffect
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.work.ExistingPeriodicWorkPolicy
 import androidx.work.PeriodicWorkRequestBuilder
 import androidx.work.WorkManager
@@ -117,7 +122,8 @@ class MainActivity : ComponentActivity() {
         if (Store.autoWatch && Store.loadChannels().isNotEmpty()) {
             try {
                 ContextCompat.startForegroundService(this, LiveService.startIntent(this))
-            } catch (_: Exception) {
+            } catch (e: Exception) {
+                LiveCapBus.log("Démarrage automatique impossible : ${e.message}", this)
             }
         }
         // Filet de securite : si Android tue l'app (batterie), un controle
@@ -147,7 +153,8 @@ private fun sendAction(context: Context, action: String, url: String? = null) {
                 ContextCompat.startForegroundService(context, intent)
             else -> context.startService(intent)
         }
-    } catch (_: Exception) {
+    } catch (e: Exception) {
+        LiveCapBus.log("Action impossible ($action) : ${e.message}", context)
     }
 }
 
@@ -264,11 +271,11 @@ private fun LiveCapRoot() {
 @Composable
 private fun Header(dark: Boolean, onToggleTheme: () -> Unit) {
     val context = LocalContext.current
-    val state by LiveCapBus.state.collectAsState()
+    val state by LiveCapBus.state.collectAsStateWithLifecycle()
     val logo = remember { BitmapFactory.decodeResource(context.resources, R.mipmap.ic_launcher) }
     Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
         if (logo != null) {
-            Image(bitmap = logo.asImageBitmap(), contentDescription = "LiveCap", modifier = Modifier.size(38.dp))
+            Image(bitmap = logo.asImageBitmap(), contentDescription = null, modifier = Modifier.size(38.dp))
             Spacer(Modifier.width(10.dp))
         }
         Text("LiveCap", fontSize = 20.sp, fontWeight = FontWeight.ExtraBold)
@@ -281,7 +288,9 @@ private fun Header(dark: Boolean, onToggleTheme: () -> Unit) {
             else -> "ARRÊTÉ" to Color(0xFF8CA0B5)
         }
         Box(
-            modifier = Modifier.clip(RoundedCornerShape(50)).background(color).padding(horizontal = 14.dp, vertical = 7.dp)
+            modifier = Modifier.clip(RoundedCornerShape(50)).background(color)
+                .semantics { liveRegion = LiveRegionMode.Polite }
+                .padding(horizontal = 14.dp, vertical = 7.dp)
         ) {
             Text(label, color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.ExtraBold)
         }
@@ -304,7 +313,7 @@ private fun CardBox(content: @Composable () -> Unit) {
 @Composable
 private fun SurveillanceTab(onOpenSettings: () -> Unit = {}) {
     val context = LocalContext.current
-    val state by LiveCapBus.state.collectAsState()
+    val state by LiveCapBus.state.collectAsStateWithLifecycle()
     var showStopConfirm by remember { mutableStateOf(false) }
     var urlText by remember { mutableStateOf("") }
     var manualActive by remember { mutableStateOf(false) }
@@ -347,6 +356,14 @@ private fun SurveillanceTab(onOpenSettings: () -> Unit = {}) {
                                 if (isStop) Brush.linearGradient(listOf(Color(0xFF2B4054), Color(0xFF16202E)))
                                 else Brush.linearGradient(listOf(Color(0xFFE84545), Color(0xFFC81E1E)))
                             )
+                            .semantics {
+                                role = Role.Button
+                                contentDescription = when {
+                                    state.downloading -> "Arrêter l'enregistrement en cours"
+                                    isStop -> "Arrêter la surveillance"
+                                    else -> "Démarrer la surveillance et l'enregistrement des lives"
+                                }
+                            }
                             .clickable {
                                 ensureNotifPermission()
                                 if (state.running) {
@@ -455,7 +472,8 @@ private fun SurveillanceTab(onOpenSettings: () -> Unit = {}) {
                                 (if (state.liveElapsedSec > 0) " / ${fmtDuration(state.liveElapsedSec)} en live" else "") +
                                 (if (state.totalBytes > 0) " (${pct.toInt()} %)" else "") +
                                 (if (state.speed > 0) " · ${"%.2f".format(state.speed / 1e6)} Mo/s$etaText" else etaText),
-                            fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant
+                            fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite }
                         )
                     }
                 }
@@ -560,7 +578,7 @@ private fun SurveillanceTab(onOpenSettings: () -> Unit = {}) {
 @Composable
 private fun DownloadsTab() {
     val context = LocalContext.current
-    val state by LiveCapBus.state.collectAsState()
+    val state by LiveCapBus.state.collectAsStateWithLifecycle()
     var history by remember { mutableStateOf(Store.loadHistory(context)) }
     var toDelete by remember { mutableStateOf<HistoryRecord?>(null) }
 
@@ -572,12 +590,9 @@ private fun DownloadsTab() {
         if (!state.downloading) history = Store.loadHistory(context)
     }
     val lifecycleOwner = LocalLifecycleOwner.current
-    DisposableEffect(lifecycleOwner) {
-        val obs = LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_RESUME) history = Store.loadHistory(context)
-        }
-        lifecycleOwner.lifecycle.addObserver(obs)
-        onDispose { lifecycleOwner.lifecycle.removeObserver(obs) }
+    LifecycleResumeEffect(lifecycleOwner, Unit) {
+        history = Store.loadHistory(context)
+        onPauseOrDispose { }
     }
 
     Column(modifier = Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -605,7 +620,7 @@ private fun DownloadsTab() {
             }
         } else {
             LazyColumn(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                items(history, key = { it.filename + it.finishedAt }) { rec ->
+                items(history, key = { it.filename + it.finishedAt }, contentType = { "history" }) { rec ->
                     Card(
                         modifier = Modifier.fillMaxWidth(),
                         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
@@ -731,12 +746,10 @@ private fun copyFileToDownloads(context: Context, file: File, kind: String): Str
 /** Recopie dans Téléchargements/LiveCap les anciens fichiers restés dans le dossier de l'app. */
 private fun migrateOldFiles(context: Context) {
     val records = Store.loadHistory(context)
-    LiveCapBus.log("Migration vérifiée : ${records.size} enregistrement(s)", context)
     var changed = false
     val updated = records.map { rec ->
         if (rec.downloadsUri == null) {
             val f = File(Store.downloadDir(context), rec.filename)
-            LiveCapBus.log("Migration ${rec.filename} : fichier présent=${f.exists()} (${f.absolutePath})", context)
             if (f.exists()) {
                 val uri = copyFileToDownloads(context, f, rec.kind)
                 if (uri != null) {
@@ -793,7 +806,7 @@ private fun SettingsTab() {
     var liveNotify by remember { mutableStateOf(Store.liveNotify) }
     var cleanup by remember { mutableStateOf(Store.cleanup) }
     var interval by remember { mutableIntStateOf(Store.checkIntervalSec) }
-    val state by LiveCapBus.state.collectAsState()
+    val state by LiveCapBus.state.collectAsStateWithLifecycle()
 
     Column(
         modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()),
@@ -914,7 +927,7 @@ private fun SettingsTab() {
 @Composable
 private fun JournalTab() {
     val context = LocalContext.current
-    val state by LiveCapBus.state.collectAsState()
+    val state by LiveCapBus.state.collectAsStateWithLifecycle()
     Column(modifier = Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Text("Journal", fontWeight = FontWeight.Bold, fontSize = 16.sp, modifier = Modifier.weight(1f))
@@ -942,7 +955,7 @@ private fun JournalTab() {
                     if (state.logLines.isNotEmpty()) listState.animateScrollToItem(state.logLines.lastIndex)
                 }
                 LazyColumn(state = listState, modifier = Modifier.padding(10.dp)) {
-                    items(state.logLines) { line ->
+                    itemsIndexed(state.logLines, key = { index, _ -> index }, contentType = { _, _ -> "log" }) { _, line ->
                         Text(line, fontSize = 12.sp, color = Color(0xFFCFE0EE))
                     }
                 }
