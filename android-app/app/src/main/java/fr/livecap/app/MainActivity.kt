@@ -9,6 +9,7 @@ import android.graphics.BitmapFactory
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.provider.MediaStore
 import android.provider.Settings
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -563,7 +564,10 @@ private fun DownloadsTab() {
     var history by remember { mutableStateOf(Store.loadHistory(context)) }
     var toDelete by remember { mutableStateOf<HistoryRecord?>(null) }
 
-    LaunchedEffect(Unit) { history = Store.loadHistory(context) }
+    LaunchedEffect(Unit) {
+        withContext(Dispatchers.IO) { migrateOldFiles(context) }
+        history = Store.loadHistory(context)
+    }
     LaunchedEffect(state.downloading) {
         if (!state.downloading) history = Store.loadHistory(context)
     }
@@ -614,10 +618,15 @@ private fun DownloadsTab() {
                                 fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
                             Text(rec.filename, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                            Text(
+                                if (rec.downloadsUri != null) "Téléchargements/LiveCap/${rec.filename}"
+                                else "Dans l'app : ${Store.downloadDir(context).absolutePath}/${rec.filename}",
+                                fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
                             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                 OutlinedButton(onClick = {
-                                    openFolder(context)
-                                }) { Text("Ouvrir") }
+                                    openPublicDownloads(context)
+                                }) { Text("Dossier") }
                                 Button(onClick = { playFile(context, rec.filename) }) { Text("Lire") }
                                 OutlinedButton(onClick = { toDelete = rec }) { Text("Supprimer") }
                             }
@@ -631,9 +640,9 @@ private fun DownloadsTab() {
             fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant
         )
         OutlinedButton(
-            onClick = { openFolder(context) },
+            onClick = { openPublicDownloads(context) },
             modifier = Modifier.fillMaxWidth()
-        ) { Text("Ouvrir le dossier") }
+        ) { Text("Ouvrir Téléchargements/LiveCap") }
     }
 
     toDelete?.let { rec ->
@@ -653,7 +662,23 @@ private fun DownloadsTab() {
     }
 }
 
-private fun openFolder(context: Context) {
+private fun openPublicDownloads(context: Context) {
+    val candidates = listOf(
+        Uri.parse("content://com.android.externalstorage.documents/document/primary%3ADownload%2FLiveCap"),
+        MediaStore.Downloads.EXTERNAL_CONTENT_URI,
+        Uri.parse("content://com.android.externalstorage.documents/document/primary%3ADownload")
+    )
+    for (data in candidates) {
+        try {
+            val intent = Intent(Intent.ACTION_VIEW).apply {
+                setDataAndType(data, "vnd.android.document/directory")
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            context.startActivity(intent)
+            return
+        } catch (_: Exception) {
+        }
+    }
     try {
         val dir = Store.downloadDir(context)
         val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", dir)
@@ -663,15 +688,66 @@ private fun openFolder(context: Context) {
         }
         context.startActivity(intent)
     } catch (_: Exception) {
-        try {
-            val intent = Intent(Intent.ACTION_VIEW).apply {
-                data = Uri.parse("content://com.android.externalstorage.documents/document/primary%3ADownload%2FLiveCap")
-                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-            }
-            context.startActivity(intent)
-        } catch (_: Exception) {
-        }
     }
+}
+
+private fun copyFileToDownloads(context: Context, file: File, kind: String): String? {
+    try {
+        val resolver = context.contentResolver
+        val values = android.content.ContentValues().apply {
+            put(MediaStore.MediaColumns.DISPLAY_NAME, file.name)
+            put(
+                MediaStore.MediaColumns.MIME_TYPE,
+                when {
+                    kind == "video" -> "video/mp4"
+                    file.extension.equals("mp3", true) -> "audio/mpeg"
+                    else -> "audio/mp4"
+                }
+            )
+            put(MediaStore.MediaColumns.RELATIVE_PATH, "Download/LiveCap/")
+            put(MediaStore.MediaColumns.IS_PENDING, 1)
+        }
+        val uri = resolver.insert(
+            MediaStore.Downloads.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY), values
+        )
+        if (uri == null) {
+            LiveCapBus.log("Copie Téléchargements impossible : insertion MediaStore refusée", context)
+            return null
+        }
+        resolver.openOutputStream(uri)?.use { out ->
+            file.inputStream().use { it.copyTo(out) }
+        } ?: return null
+        val done = android.content.ContentValues().apply {
+            put(MediaStore.MediaColumns.IS_PENDING, 0)
+        }
+        resolver.update(uri, done, null, null)
+        return uri.toString()
+    } catch (e: Exception) {
+        LiveCapBus.log("Copie Téléchargements impossible : ${e.message}", context)
+        return null
+    }
+}
+
+/** Recopie dans Téléchargements/LiveCap les anciens fichiers restés dans le dossier de l'app. */
+private fun migrateOldFiles(context: Context) {
+    val records = Store.loadHistory(context)
+    LiveCapBus.log("Migration vérifiée : ${records.size} enregistrement(s)", context)
+    var changed = false
+    val updated = records.map { rec ->
+        if (rec.downloadsUri == null) {
+            val f = File(Store.downloadDir(context), rec.filename)
+            LiveCapBus.log("Migration ${rec.filename} : fichier présent=${f.exists()} (${f.absolutePath})", context)
+            if (f.exists()) {
+                val uri = copyFileToDownloads(context, f, rec.kind)
+                if (uri != null) {
+                    changed = true
+                    LiveCapBus.log("Ancien fichier copié dans Téléchargements/LiveCap : ${rec.filename}", context)
+                    rec.copy(downloadsUri = uri)
+                } else rec
+            } else rec
+        } else rec
+    }
+    if (changed) Store.saveHistory(context, updated)
 }
 
 private fun playFile(context: Context, filename: String) {

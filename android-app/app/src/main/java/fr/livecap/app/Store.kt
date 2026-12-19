@@ -214,6 +214,26 @@ object Store {
         } catch (_: Exception) {
         }
     }
+
+    fun saveHistory(context: Context, records: List<HistoryRecord>) {
+        try {
+            val arr = JSONArray()
+            records.forEach { r ->
+                arr.put(
+                    JSONObject()
+                        .put("filename", r.filename)
+                        .put("kind", r.kind)
+                        .put("size", r.size)
+                        .put("duration", r.durationSec ?: JSONObject.NULL)
+                        .put("finishedAt", r.finishedAt)
+                        .put("downloadsUri", r.downloadsUri ?: JSONObject.NULL)
+                        .put("title", r.title ?: "")
+                )
+            }
+            historyFile(context).writeText(arr.toString())
+        } catch (_: Exception) {
+        }
+    }
 }
 
 fun fmtDuration(seconds: Long): String {

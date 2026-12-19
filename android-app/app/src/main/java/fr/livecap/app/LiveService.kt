@@ -429,7 +429,7 @@ class LiveService : LifecycleService() {
         try {
             val resolver = contentResolver
             val isVideo = mode == "video"
-            val collection = MediaStore.Downloads.EXTERNAL_CONTENT_URI
+            val collection = MediaStore.Downloads.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
             val values = android.content.ContentValues().apply {
                 put(MediaStore.MediaColumns.DISPLAY_NAME, file.name)
                 put(
@@ -440,10 +440,14 @@ class LiveService : LifecycleService() {
                         else -> "audio/mp4"
                     }
                 )
-                put(MediaStore.MediaColumns.RELATIVE_PATH, "Download/LiveCap")
+                put(MediaStore.MediaColumns.RELATIVE_PATH, "Download/LiveCap/")
                 put(MediaStore.MediaColumns.IS_PENDING, 1)
             }
-            val uri = resolver.insert(collection, values) ?: return null
+            val uri = resolver.insert(collection, values)
+            if (uri == null) {
+                LiveCapBus.log("Copie Téléchargements impossible : insertion MediaStore refusée", this)
+                return null
+            }
             resolver.openOutputStream(uri)?.use { out ->
                 file.inputStream().use { it.copyTo(out) }
             } ?: return null
