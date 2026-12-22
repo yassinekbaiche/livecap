@@ -14,20 +14,36 @@ class StopAbort(Exception):
     pass
 
 
-def _base_opts():
-    return {
+def _base_opts(js_runtime_path=""):
+    opts = {
         "quiet": True,
         "no_warnings": True,
         "noplaylist": True,
         "socket_timeout": 30,
         "retries": 3,
         "fragment_retries": 10,
+        # Contournement SABR/PO-token (comme NewPipeExtractor) : les clients
+        # visionos et ios_producer ne requierent ni JS player ni PO token et
+        # donnent encore des URLs directes. tv_samsung/web en complement
+        # pour les formats que les deux premiers ne fournissent pas.
+        # (android_vr est volontairement absent : 403 sur tous les formats
+        # depuis aout 2026, retire des clients par defaut de yt-dlp.)
+        "extractor_args": {
+            "youtube": {
+                "player_client": ["visionos", "ios_producer", "tv_samsung", "web"],
+            }
+        },
     }
+    # Runtime JS externe (QuickJS embarque, comme Seal) pour les challenges
+    # EJS des clients qui l'exigent. Sans lui, extraction degradee et 403.
+    if js_runtime_path:
+        opts["js_runtimes"] = {"quickjs": {"path": js_runtime_path}}
+    return opts
 
 
-def check_live(url):
+def check_live(url, js_runtime_path=""):
     try:
-        with yt_dlp.YoutubeDL(_base_opts()) as ydl:
+        with yt_dlp.YoutubeDL(_base_opts(js_runtime_path)) as ydl:
             info = ydl.extract_info(url, download=False) or {}
         try:
             release_ts = int(info.get("release_timestamp") or 0)
@@ -67,7 +83,7 @@ def check_live(url):
         return json.dumps({"is_live": False, "channel": channel, "error": str(e)})
 
 
-def download(url, outtmpl, height, mode, reporter=None, control=None):
+def download(url, outtmpl, height, mode, reporter=None, control=None, js_runtime_path=""):
     state = {"last": 0.0}
 
     def hook(d):
@@ -92,7 +108,7 @@ def download(url, outtmpl, height, mode, reporter=None, control=None):
             except Exception:
                 pass
 
-    opts = _base_opts()
+    opts = _base_opts(js_runtime_path)
     opts["progress_hooks"] = [hook]
     opts["outtmpl"] = outtmpl
     opts["live_from_start"] = True

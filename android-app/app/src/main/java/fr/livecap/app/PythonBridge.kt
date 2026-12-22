@@ -38,10 +38,10 @@ class ProgressReporter(
 object YtBridge {
     private val lock = Any()
 
-    fun checkLive(url: String): LiveInfo {
+    fun checkLive(url: String, jsRuntimePath: String = ""): LiveInfo {
         synchronized(lock) {
             val raw = Python.getInstance().getModule("yt")
-                .callAttr("check_live", url).toString()
+                .callAttr("check_live", url, jsRuntimePath).toString()
             val o = JSONObject(raw)
             return LiveInfo(
                 isLive = o.optBoolean("is_live"),
@@ -59,11 +59,12 @@ object YtBridge {
         height: Int,
         mode: String,
         control: DownloadControl,
-        reporter: ProgressReporter
+        reporter: ProgressReporter,
+        jsRuntimePath: String = ""
     ): DownloadResult {
         synchronized(lock) {
             val raw = Python.getInstance().getModule("yt")
-                .callAttr("download", url, outTmpl, height, mode, reporter, control)
+                .callAttr("download", url, outTmpl, height, mode, reporter, control, jsRuntimePath)
                 .toString()
             val o = JSONObject(raw)
             return DownloadResult(

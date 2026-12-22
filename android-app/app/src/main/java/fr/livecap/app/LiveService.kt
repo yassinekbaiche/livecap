@@ -79,7 +79,18 @@ class LiveService : LifecycleService() {
         super.onCreate()
         Store.init(this)
         createChannels()
+        if (!File(applicationInfo.nativeLibraryDir, "libqjs.so").exists()) {
+            LiveCapBus.log(
+                "Runtime JavaScript (QuickJS) introuvable : extraction YouTube dégradée possible",
+                this
+            )
+        }
     }
+
+    /** Chemin du binaire QuickJS embarque (libqjs.so), "" s'il est absent pour cet ABI. */
+    private fun jsRuntimePath(): String =
+        File(applicationInfo.nativeLibraryDir, "libqjs.so")
+            .takeIf { it.exists() }?.absolutePath.orEmpty()
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
@@ -181,7 +192,7 @@ class LiveService : LifecycleService() {
         for (ch in channels) {
             if (!running) return
             val info = try {
-                YtBridge.checkLive(Store.channelLiveUrl(ch.id))
+                YtBridge.checkLive(Store.channelLiveUrl(ch.id), jsRuntimePath())
             } catch (e: Exception) {
                 LiveCapBus.log("Vérification ${ch.label} impossible : ${e.message}", this)
                 LiveInfo()
@@ -190,7 +201,7 @@ class LiveService : LifecycleService() {
                 if (pausedVideoId != null) {
                     // le live en pause semble termine : on nettoie l'etat pause
                     val still = try {
-                        YtBridge.checkLive(Store.channelLiveUrl(ch.id)).isLive
+                        YtBridge.checkLive(Store.channelLiveUrl(ch.id), jsRuntimePath()).isLive
                     } catch (_: Exception) {
                         false
                     }
@@ -254,7 +265,7 @@ class LiveService : LifecycleService() {
         // Lien de chaine : on cherche son live en cours
         val liveUrl = Store.channelLiveUrl(url)
         val info = try {
-            YtBridge.checkLive(liveUrl)
+            YtBridge.checkLive(liveUrl, jsRuntimePath())
         } catch (_: Exception) {
             LiveInfo()
         }
@@ -340,7 +351,7 @@ class LiveService : LifecycleService() {
         }
 
         val result = try {
-            YtBridge.download(req.url, outTmpl, Store.height, Store.format, control, reporter)
+            YtBridge.download(req.url, outTmpl, Store.height, Store.format, control, reporter, jsRuntimePath())
         } catch (e: Exception) {
             DownloadResult(status = "error", error = e.message ?: "erreur inconnue")
         }
