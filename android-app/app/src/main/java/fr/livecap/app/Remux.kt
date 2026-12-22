@@ -60,7 +60,10 @@ fun remuxMp4(videoFile: File, audioFile: File, output: File): Boolean {
         aEx.setDataSource(audioFile.absolutePath)
         val vTrack = findTrack(vEx, "video/")
         val aTrack = findTrack(aEx, "audio/")
-        if (vTrack < 0 || aTrack < 0) return false
+        if (vTrack < 0 || aTrack < 0) {
+            LiveCapBus.log("Fusion MP4 impossible : piste vidéo=$vTrack audio=$aTrack", null)
+            return false
+        }
 
         fun bufferFor(format: MediaFormat): ByteBuffer {
             val cap = if (format.containsKey(MediaFormat.KEY_MAX_INPUT_SIZE)) {
@@ -84,6 +87,7 @@ fun remuxMp4(videoFile: File, audioFile: File, output: File): Boolean {
 
         vSrc.loadCurrent()
         aSrc.loadCurrent()
+        var samples = 0L
         while (vSrc.curSize >= 0 || aSrc.curSize >= 0) {
             val src = when {
                 aSrc.curSize < 0 -> vSrc
@@ -98,8 +102,15 @@ fun remuxMp4(videoFile: File, audioFile: File, output: File): Boolean {
                 flags = src.extractor.sampleFlags
             }
             muxer.writeSampleData(src.muxTrack, src.buffer, info)
+            samples++
             src.moveNext()
         }
+        // stop() ecrit l'index final : obligatoire AVANT de verifier le fichier.
+        muxer.stop()
+        started = false
+        muxer.release()
+        muxer = null
+        LiveCapBus.log("Fusion MP4 : $samples samples écrits", null)
         return output.exists() && output.length() > 0
     } catch (e: Exception) {
         LiveCapBus.log("Fusion MP4 impossible : ${e.message}", null)

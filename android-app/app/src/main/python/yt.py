@@ -1,6 +1,7 @@
 import json
 import os
 import re
+import threading
 import time
 import urllib.request
 
@@ -20,9 +21,16 @@ def _base_opts(js_runtime_path=""):
         "quiet": True,
         "no_warnings": True,
         "noplaylist": True,
-        "socket_timeout": 30,
-        "retries": 3,
-        "fragment_retries": 10,
+        # Bornes volontairement courtes : l'arret (STOP/pause) n'est vu qu'entre
+        # deux fragments, des retries trop longs retardaient l'arret de
+        # plusieurs minutes sur une connexion qui stalle.
+        "socket_timeout": 15,
+        "retries": 2,
+        "fragment_retries": 5,
+        "retry_sleep_functions": {
+            "http": lambda n: min(2 ** n, 8),
+            "fragment": lambda n: min(2 ** n, 8),
+        },
         # Contournement SABR/PO-token (comme NewPipeExtractor) : les clients
         # visionos et ios_producer ne requierent ni JS player ni PO token et
         # donnent encore des URLs directes. tv_samsung en complement.
@@ -32,6 +40,9 @@ def _base_opts(js_runtime_path=""):
         "extractor_args": {
             "youtube": {
                 "player_client": ["visionos", "ios_producer", "tv_samsung"],
+                # En live, les pistes adaptatives HTTPS sont marquees
+                # "incomplete" par yt-dlp et filtrees sans cet argument.
+                "formats": ["incomplete"],
             }
         },
     }
@@ -156,43 +167,72 @@ def _pick_audio_format(info, bitrate=0):
     return max(pool, key=lambda f: f.get("abr") or 0)
 
 
+def _existing(path):
+    """Fichier reellement present (yt-dlp garde .part tant que non termine)."""
+    for candidate in (path, path + ".part"):
+        if os.path.exists(candidate):
+            return candidate
+    return path
+
+
+def _find_track(base, part):
+    """Fichier d'une piste (video/audio), extension reelle et .part inclus."""
+    cands = [
+        p for p in __import__("glob").glob(f"{base}_{part}.*")
+        if not p.endswith(".ytdl") and "-Frag" not in p
+    ]
+    cands.sort(key=lambda p: os.path.getsize(p) if os.path.exists(p) else 0, reverse=True)
+    return cands[0] if cands else ""
+
+
 def download(url, outtmpl, height, mode, reporter=None, control=None,
              js_runtime_path="", bitrate=0):
-    state = {"last": 0.0, "offset": 0.0, "scale": 100.0, "done_base": 0, "total_base": 0}
+    # Etat partage entre les deux pistes telechargees en parallele.
+    lock = threading.Lock()
+    state = {
+        "last": 0.0,
+        "video_done": 0, "audio_done": 0,
+        "video_total": 0, "audio_total": 0,
+    }
 
-    def hook(d):
-        if d.get("status") != "downloading":
-            return
-        if control is not None:
-            if control.isStopRequested():
-                raise StopAbort()
-            if control.isPauseRequested():
-                raise PauseAbort()
-        now = time.time()
-        if now - state["last"] < 1:
-            return
-        state["last"] = now
-        total = d.get("total_bytes") or d.get("total_bytes_estimate") or 0
-        done = d.get("downloaded_bytes") or 0
-        speed = d.get("speed") or 0
-        pct_raw = (done / total * 100.0) if total else 0.0
-        pct = state["offset"] + pct_raw * state["scale"] / 100.0
-        if reporter is not None:
-            try:
-                reporter.onProgress(
-                    float(pct),
-                    int(state["done_base"] + done),
-                    int(state["total_base"] + total),
-                    float(speed),
-                )
-            except Exception:
-                pass
+    def make_hook(part):
+        def hook(d):
+            if d.get("status") != "downloading":
+                return
+            if control is not None:
+                if control.isStopRequested():
+                    raise StopAbort()
+                if control.isPauseRequested():
+                    raise PauseAbort()
+            now = time.time()
+            with lock:
+                if now - state["last"] < 1:
+                    return
+                state["last"] = now
+                done = d.get("downloaded_bytes") or 0
+                total = d.get("total_bytes") or d.get("total_bytes_estimate") or 0
+                speed = d.get("speed") or 0
+                state[part + "_done"] = done
+                if total:
+                    state[part + "_total"] = total
+                sum_done = state["video_done"] + state["audio_done"]
+                sum_total = state["video_total"] + state["audio_total"]
+                pct = (sum_done / sum_total * 100.0) if sum_total > 0 else 0.0
+                if reporter is not None:
+                    try:
+                        reporter.onProgress(
+                            float(min(pct, 100.0)), int(sum_done), int(sum_total), float(speed)
+                        )
+                    except Exception:
+                        pass
+        return hook
 
     try:
         if mode == "video":
             # Depuis SABR, les formats video+audio muxes ont disparu :
-            # on telecharge les pistes separees, la fusion en MP4 est faite
-            # cote Android par MediaMuxer (aucun ffmpeg requis).
+            # on telecharge les pistes separees EN PARALLELE (indispensable
+            # pour un live, qui ne se termine jamais tout seul), la fusion
+            # en MP4 est faite cote Android par MediaMuxer (aucun ffmpeg).
             with yt_dlp.YoutubeDL(_base_opts(js_runtime_path)) as ydl:
                 info = ydl.extract_info(url, download=False) or {}
             vfmt = _pick_video_format(info, height)
@@ -209,35 +249,56 @@ def download(url, outtmpl, height, mode, reporter=None, control=None,
                 })
             base = outtmpl.rsplit(".%(ext)s", 1)[0] if ".%(ext)s" in outtmpl else outtmpl
 
-            def dl_one(fmt_id, tmpl):
+            files = {}
+            aborts = {}
+
+            def run_track(part, fmt_id):
                 o = _base_opts(js_runtime_path)
                 o["format"] = str(fmt_id)
+                tmpl = base + f"_{part}.%(ext)s"
                 o["outtmpl"] = tmpl
                 o["live_from_start"] = True
-                o["progress_hooks"] = [hook]
-                with yt_dlp.YoutubeDL(o) as ydl2:
-                    inf = ydl2.extract_info(url, download=True) or {}
-                    return ydl2.prepare_filename(inf) if inf else tmpl
+                o["progress_hooks"] = [make_hook(part)]
+                try:
+                    with yt_dlp.YoutubeDL(o) as ydl2:
+                        inf = ydl2.extract_info(url, download=True) or {}
+                        fname = ydl2.prepare_filename(inf) if inf else tmpl
+                    files[part] = _existing(fname)
+                except PauseAbort:
+                    aborts[part] = "paused"
+                    files[part] = _find_track(base, part)
+                except StopAbort:
+                    aborts[part] = "stopped"
+                    files[part] = _find_track(base, part)
+                except Exception as e:
+                    aborts[part] = "error"
+                    aborts[part + "_error"] = str(e)[:160]
 
-            state.update({"offset": 0.0, "scale": 80.0, "done_base": 0, "total_base": 0})
-            video_file = dl_one(vfmt["format_id"], base + "_video.%(ext)s")
-            try:
-                vsize = os.path.getsize(video_file)
-            except OSError:
-                vsize = 0
-            state.update({"offset": 80.0, "scale": 20.0, "done_base": vsize, "total_base": vsize})
-            state["last"] = 0.0
-            audio_file = dl_one(afmt["format_id"], base + "_audio.%(ext)s")
+            threads = [
+                threading.Thread(target=run_track, args=("video", vfmt["format_id"])),
+                threading.Thread(target=run_track, args=("audio", afmt["format_id"])),
+            ]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join()
+
+            if "error" in aborts.values():
+                err = aborts.get("video_error") or aborts.get("audio_error") or "erreur inconnue"
+                return json.dumps({"status": "error", "error": err})
+            if "paused" in aborts.values():
+                return json.dumps({"status": "paused"})
+            status = "stopped_remux" if "stopped" in aborts.values() else "done_remux"
             return json.dumps({
-                "status": "done_remux",
-                "video_filename": video_file,
-                "audio_filename": audio_file,
+                "status": status,
+                "video_filename": files.get("video", ""),
+                "audio_filename": files.get("audio", ""),
                 "duration": info.get("duration"),
                 "title": info.get("title") or "",
             })
 
         opts = _base_opts(js_runtime_path)
-        opts["progress_hooks"] = [hook]
+        opts["progress_hooks"] = [make_hook("audio")]
         opts["outtmpl"] = outtmpl
         opts["live_from_start"] = True
         opts["format"] = _audio_selector(bitrate)
@@ -253,6 +314,16 @@ def download(url, outtmpl, height, mode, reporter=None, control=None,
     except PauseAbort:
         return json.dumps({"status": "paused"})
     except StopAbort:
-        return json.dumps({"status": "stopped"})
+        # Arret manuel : on renvoie le fichier partiel pour que l'app le
+        # finalise et le livre dans Telechargements (un live s'arrete ainsi).
+        base = outtmpl.rsplit(".%(ext)s", 1)[0] if ".%(ext)s" in outtmpl else outtmpl
+        found = [
+            p for p in __import__("glob").glob(base + ".*")
+            if not p.endswith(".ytdl") and "-Frag" not in p
+        ]
+        # Le fichier principal est le plus gros (les fragments temporaires
+        # -Frag sont exclus ci-dessus).
+        found.sort(key=lambda p: os.path.getsize(p) if os.path.exists(p) else 0, reverse=True)
+        return json.dumps({"status": "stopped", "filename": found[0] if found else ""})
     except Exception as e:
         return json.dumps({"status": "error", "error": str(e)})

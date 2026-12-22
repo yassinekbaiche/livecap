@@ -123,6 +123,8 @@ class LiveService : LifecycleService() {
             }
             ACTION_MANUAL -> {
                 startForegroundCompat(buildNotification("Téléchargement manuel…", ""))
+                control.stopRequested = false
+                control.pauseRequested = false
                 val url = intent.getStringExtra(EXTRA_URL).orEmpty()
                 if (url.isNotBlank()) {
                     manualExecutor.execute { handleManual(url) }
@@ -131,6 +133,8 @@ class LiveService : LifecycleService() {
             }
             else -> {
                 startForegroundCompat(buildNotification("Surveillance en cours", "Vérification des chaînes…"))
+                control.stopRequested = false
+                control.pauseRequested = false
                 startPollLoopIfNeeded()
                 return START_STICKY
             }
@@ -243,8 +247,13 @@ class LiveService : LifecycleService() {
     }
 
     private fun existingStem(dir: File, videoId: String): String? {
+        // Seuls les fichiers de sortie principaux comptent : pas les pistes
+        // separees (_video/_audio), les fragments -Frag, ni les .ytdl/.part.
         val f = dir.listFiles()?.filter {
-            it.isFile() && it.name.contains(videoId) && !it.name.endsWith(".ytdl")
+            it.isFile() && it.name.contains(videoId) &&
+                !it.name.endsWith(".ytdl") &&
+                !it.name.contains("-Frag") &&
+                !it.name.contains("_video.") && !it.name.contains("_audio.")
         }?.maxByOrNull { it.lastModified() } ?: return null
         var n = f.name
         n = Regex("-Frag.*$").replace(n, "")
@@ -358,12 +367,21 @@ class LiveService : LifecycleService() {
 
         // Mode video : les pistes separees sont fusionnees ici en MP4
         // (MediaMuxer), faute de formats muxes chez YouTube (SABR).
-        val result = if (rawResult.status == "done_remux") {
+        // stopped_remux : arret manuel d'un live -> on finalise quand meme
+        // ce qui a ete enregistre au lieu de perdre les fichiers partiels.
+        val result = if (rawResult.status == "done_remux" || rawResult.status == "stopped_remux") {
             val vFile = File(rawResult.videoFilename)
             val aFile = File(rawResult.audioFilename)
             val outFile = File(dir, "$stem.mp4")
             if (vFile.exists() && aFile.exists() && remuxMp4(vFile, aFile, outFile)) {
-                LiveCapBus.log("Pistes vidéo et audio fusionnées en MP4", this)
+                LiveCapBus.log(
+                    if (rawResult.status == "stopped_remux") {
+                        "Enregistrement arrêté : pistes fusionnées en MP4"
+                    } else {
+                        "Pistes vidéo et audio fusionnées en MP4"
+                    },
+                    this
+                )
                 DownloadResult(
                     status = "done",
                     filename = outFile.absolutePath,
@@ -413,7 +431,34 @@ class LiveService : LifecycleService() {
                 updateForeground(buildNotification("En pause", req.channelLabel))
             }
             "stopped" -> {
-                LiveCapBus.log("Téléchargement arrêté : fichier partiel conservé", this)
+                // Arret manuel : on finalise le fichier partiel (live
+                // enregistre) et on le livre dans Telechargements.
+                val partial = if (result.filename.isNotBlank()) File(result.filename) else null
+                if (partial != null && partial.exists() && partial.length() > 0) {
+                    val cleanName = partial.name.removeSuffix(".part")
+                    val finalFile = File(partial.parentFile, cleanName)
+                    if (partial != finalFile) {
+                        partial.copyTo(finalFile, overwrite = true)
+                        partial.delete()
+                    }
+                    File(partial.parentFile, "$cleanName.ytdl").delete()
+                    val uri = copyToDownloads(finalFile, Store.format)
+                    Store.appendHistory(
+                        this,
+                        HistoryRecord(
+                            filename = finalFile.name,
+                            kind = Store.format,
+                            size = finalFile.length(),
+                            durationSec = null,
+                            finishedAt = System.currentTimeMillis(),
+                            downloadsUri = uri,
+                            title = req.title
+                        )
+                    )
+                    LiveCapBus.log("Enregistrement arrêté : fichier finalisé (${finalFile.name})", this)
+                } else {
+                    LiveCapBus.log("Téléchargement arrêté : fichier partiel conservé", this)
+                }
             }
             else -> {
                 LiveCapBus.log("Échec téléchargement ${req.videoId} : ${result.error.take(200)}", this)
