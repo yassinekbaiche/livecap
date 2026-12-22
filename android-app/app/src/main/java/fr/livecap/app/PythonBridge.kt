@@ -12,8 +12,10 @@ data class LiveInfo(
 )
 
 data class DownloadResult(
-    val status: String = "error", // done | paused | stopped | error
+    val status: String = "error", // done | done_remux | paused | stopped | error
     val filename: String = "",
+    val videoFilename: String = "",
+    val audioFilename: String = "",
     val durationSec: Long? = null,
     val title: String = "",
     val error: String = ""
@@ -60,16 +62,19 @@ object YtBridge {
         mode: String,
         control: DownloadControl,
         reporter: ProgressReporter,
-        jsRuntimePath: String = ""
+        jsRuntimePath: String = "",
+        bitrate: Int = 0
     ): DownloadResult {
         synchronized(lock) {
             val raw = Python.getInstance().getModule("yt")
-                .callAttr("download", url, outTmpl, height, mode, reporter, control, jsRuntimePath)
+                .callAttr("download", url, outTmpl, height, mode, reporter, control, jsRuntimePath, bitrate)
                 .toString()
             val o = JSONObject(raw)
             return DownloadResult(
                 status = o.optString("status", "error"),
                 filename = o.optString("filename"),
+                videoFilename = o.optString("video_filename"),
+                audioFilename = o.optString("audio_filename"),
                 durationSec = if (o.has("duration") && !o.isNull("duration")) o.optLong("duration") else null,
                 title = o.optString("title"),
                 error = o.optString("error")

@@ -350,10 +350,34 @@ class LiveService : LifecycleService() {
             }
         }
 
-        val result = try {
-            YtBridge.download(req.url, outTmpl, Store.height, Store.format, control, reporter, jsRuntimePath())
+        val rawResult = try {
+            YtBridge.download(req.url, outTmpl, Store.height, Store.format, control, reporter, jsRuntimePath(), Store.audioBitrate)
         } catch (e: Exception) {
             DownloadResult(status = "error", error = e.message ?: "erreur inconnue")
+        }
+
+        // Mode video : les pistes separees sont fusionnees ici en MP4
+        // (MediaMuxer), faute de formats muxes chez YouTube (SABR).
+        val result = if (rawResult.status == "done_remux") {
+            val vFile = File(rawResult.videoFilename)
+            val aFile = File(rawResult.audioFilename)
+            val outFile = File(dir, "$stem.mp4")
+            if (vFile.exists() && aFile.exists() && remuxMp4(vFile, aFile, outFile)) {
+                LiveCapBus.log("Pistes vidéo et audio fusionnées en MP4", this)
+                DownloadResult(
+                    status = "done",
+                    filename = outFile.absolutePath,
+                    durationSec = rawResult.durationSec,
+                    title = rawResult.title
+                )
+            } else {
+                DownloadResult(
+                    status = "error",
+                    error = "Fusion MP4 impossible (pistes séparées conservées dans le dossier de l'app)"
+                )
+            }
+        } else {
+            rawResult
         }
 
         when (result.status) {

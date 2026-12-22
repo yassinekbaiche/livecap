@@ -1,4 +1,5 @@
 import json
+import os
 import re
 import time
 import urllib.request
@@ -24,13 +25,13 @@ def _base_opts(js_runtime_path=""):
         "fragment_retries": 10,
         # Contournement SABR/PO-token (comme NewPipeExtractor) : les clients
         # visionos et ios_producer ne requierent ni JS player ni PO token et
-        # donnent encore des URLs directes. tv_samsung/web en complement
-        # pour les formats que les deux premiers ne fournissent pas.
-        # (android_vr est volontairement absent : 403 sur tous les formats
-        # depuis aout 2026, retire des clients par defaut de yt-dlp.)
+        # donnent encore des URLs directes. tv_samsung en complement.
+        # (web est volontairement absent : uniquement des formats SABR,
+        # qui tombent en 403 sans PO token. android_vr aussi : 403 sur
+        # tous les formats depuis aout 2026, retire des clients yt-dlp.)
         "extractor_args": {
             "youtube": {
-                "player_client": ["visionos", "ios_producer", "tv_samsung", "web"],
+                "player_client": ["visionos", "ios_producer", "tv_samsung"],
             }
         },
     }
@@ -83,8 +84,81 @@ def check_live(url, js_runtime_path=""):
         return json.dumps({"is_live": False, "channel": channel, "error": str(e)})
 
 
-def download(url, outtmpl, height, mode, reporter=None, control=None, js_runtime_path=""):
-    state = {"last": 0.0}
+def _audio_selector(bitrate=0):
+    try:
+        b = int(bitrate or 0)
+    except (TypeError, ValueError):
+        b = 0
+    if b > 0:
+        # Plafond sur la piste source (pas de transcodage : l'Android n'a pas
+        # de ffmpeg), avec 15 % de marge pour ne pas retomber sur une piste
+        # tres inferieure (ex. 49 kbps pour un choix de 128). Les formats
+        # HTTPS directs sont preferes aux formats SABR (403 sans PO token).
+        cap = int(b * 1.15)
+        return (
+            f"bestaudio[ext=m4a][abr<={cap}][protocol=https]"
+            f"/bestaudio[abr<={cap}][protocol=https]"
+            "/bestaudio[ext=m4a]/bestaudio/best"
+        )
+    return "bestaudio[ext=m4a][protocol=https]/bestaudio[ext=m4a]/bestaudio/best"
+
+
+def _pick_video_format(info, height):
+    """Meilleure piste video MP4 <= height (avc1 de preference, pour MediaMuxer)."""
+    try:
+        limit = int(height)
+    except (TypeError, ValueError):
+        limit = 1080
+    fmts = info.get("formats") or []
+    cand = [
+        f for f in fmts
+        if f.get("vcodec") not in (None, "none")
+        and f.get("ext") == "mp4"
+        and f.get("height")
+        and f["height"] <= limit
+    ]
+    if not cand:
+        return None
+    avc = [f for f in cand if (f.get("vcodec") or "").startswith("avc1")]
+    pool = avc or cand
+    # HTTPS (DASH) avant HLS (m3u8) : fichier plus simple pour MediaMuxer.
+    return max(
+        pool,
+        key=lambda f: (
+            (f.get("height") or 0),
+            1 if f.get("protocol") in ("https", "http") else 0,
+            f.get("tbr") or 0,
+        ),
+    )
+
+
+def _pick_audio_format(info, bitrate=0):
+    """Meilleure piste audio seule (m4a de preference), plafonnee si demande."""
+    try:
+        b = int(bitrate or 0)
+    except (TypeError, ValueError):
+        b = 0
+    fmts = info.get("formats") or []
+    cand = [
+        f for f in fmts
+        if f.get("vcodec") in (None, "none") and f.get("acodec") not in (None, "none")
+    ]
+    if not cand:
+        return None
+    m4a = [f for f in cand if f.get("ext") == "m4a"]
+    pool = m4a or cand
+    if b > 0:
+        # Bitrate cible : piste au bitrate le plus proche (le plafond sec
+        # ferait par exemple retomber de 129 kbps a 49 kbps pour 128).
+        pool = [f for f in pool if f.get("abr")]
+        if pool:
+            return min(pool, key=lambda f: (abs(f["abr"] - b), -(f.get("abr") or 0)))
+    return max(pool, key=lambda f: f.get("abr") or 0)
+
+
+def download(url, outtmpl, height, mode, reporter=None, control=None,
+             js_runtime_path="", bitrate=0):
+    state = {"last": 0.0, "offset": 0.0, "scale": 100.0, "done_base": 0, "total_base": 0}
 
     def hook(d):
         if d.get("status") != "downloading":
@@ -101,23 +175,72 @@ def download(url, outtmpl, height, mode, reporter=None, control=None, js_runtime
         total = d.get("total_bytes") or d.get("total_bytes_estimate") or 0
         done = d.get("downloaded_bytes") or 0
         speed = d.get("speed") or 0
-        pct = (done / total * 100.0) if total else 0.0
+        pct_raw = (done / total * 100.0) if total else 0.0
+        pct = state["offset"] + pct_raw * state["scale"] / 100.0
         if reporter is not None:
             try:
-                reporter.onProgress(float(pct), int(done), int(total), float(speed))
+                reporter.onProgress(
+                    float(pct),
+                    int(state["done_base"] + done),
+                    int(state["total_base"] + total),
+                    float(speed),
+                )
             except Exception:
                 pass
 
-    opts = _base_opts(js_runtime_path)
-    opts["progress_hooks"] = [hook]
-    opts["outtmpl"] = outtmpl
-    opts["live_from_start"] = True
-    if mode == "video":
-        opts["format"] = f"best[height<={height}]/best"
-    else:
-        opts["format"] = "bestaudio[ext=m4a]/bestaudio/best"
-
     try:
+        if mode == "video":
+            # Depuis SABR, les formats video+audio muxes ont disparu :
+            # on telecharge les pistes separees, la fusion en MP4 est faite
+            # cote Android par MediaMuxer (aucun ffmpeg requis).
+            with yt_dlp.YoutubeDL(_base_opts(js_runtime_path)) as ydl:
+                info = ydl.extract_info(url, download=False) or {}
+            vfmt = _pick_video_format(info, height)
+            if vfmt is None:
+                return json.dumps({
+                    "status": "error",
+                    "error": f"Aucun format video MP4 <= {height}p disponible pour cette video/live",
+                })
+            afmt = _pick_audio_format(info, bitrate)
+            if afmt is None:
+                return json.dumps({
+                    "status": "error",
+                    "error": "Aucun format audio disponible pour cette video/live",
+                })
+            base = outtmpl.rsplit(".%(ext)s", 1)[0] if ".%(ext)s" in outtmpl else outtmpl
+
+            def dl_one(fmt_id, tmpl):
+                o = _base_opts(js_runtime_path)
+                o["format"] = str(fmt_id)
+                o["outtmpl"] = tmpl
+                o["live_from_start"] = True
+                o["progress_hooks"] = [hook]
+                with yt_dlp.YoutubeDL(o) as ydl2:
+                    inf = ydl2.extract_info(url, download=True) or {}
+                    return ydl2.prepare_filename(inf) if inf else tmpl
+
+            state.update({"offset": 0.0, "scale": 80.0, "done_base": 0, "total_base": 0})
+            video_file = dl_one(vfmt["format_id"], base + "_video.%(ext)s")
+            try:
+                vsize = os.path.getsize(video_file)
+            except OSError:
+                vsize = 0
+            state.update({"offset": 80.0, "scale": 20.0, "done_base": vsize, "total_base": vsize})
+            state["last"] = 0.0
+            audio_file = dl_one(afmt["format_id"], base + "_audio.%(ext)s")
+            return json.dumps({
+                "status": "done_remux",
+                "video_filename": video_file,
+                "audio_filename": audio_file,
+                "duration": info.get("duration"),
+                "title": info.get("title") or "",
+            })
+
+        opts = _base_opts(js_runtime_path)
+        opts["progress_hooks"] = [hook]
+        opts["outtmpl"] = outtmpl
+        opts["live_from_start"] = True
+        opts["format"] = _audio_selector(bitrate)
         with yt_dlp.YoutubeDL(opts) as ydl:
             info = ydl.extract_info(url, download=True) or {}
             filename = ydl.prepare_filename(info) if info else outtmpl

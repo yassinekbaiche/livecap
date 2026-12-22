@@ -88,6 +88,11 @@ object Store {
         get() = prefs.getInt("height", 1080)
         set(v) = prefs.edit().putInt("height", v).apply()
 
+    /** Plafond bitrate audio en kbps, 0 = automatique (meilleure piste). */
+    var audioBitrate: Int
+        get() = prefs.getInt("audio_bitrate", 0)
+        set(v) = prefs.edit().putInt("audio_bitrate", v).apply()
+
     var checkIntervalSec: Int
         get() = prefs.getInt("check_interval", 600)
         set(v) = prefs.edit().putInt("check_interval", v).apply()

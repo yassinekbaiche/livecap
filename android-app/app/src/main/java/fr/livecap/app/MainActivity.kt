@@ -483,6 +483,7 @@ private fun SurveillanceTab(onOpenSettings: () -> Unit = {}) {
         CardBox {
             var fmt by remember { mutableStateOf(Store.format) }
             var height by remember { mutableIntStateOf(Store.height) }
+            var bitrate by remember { mutableIntStateOf(Store.audioBitrate) }
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text("Format", fontWeight = FontWeight.Bold)
                 FilterChip(
@@ -520,7 +521,25 @@ private fun SurveillanceTab(onOpenSettings: () -> Unit = {}) {
                     }
                 }
             } else {
-                Text("Audio seul (M4A, meilleure qualité disponible)", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.horizontalScroll(rememberScrollState())) {
+                    Text("Bitrate max :", fontSize = 13.sp, modifier = Modifier.align(Alignment.CenterVertically))
+                    listOf(0, 128, 160, 192, 256, 320).forEach { b ->
+                        FilterChip(
+                            selected = bitrate == b,
+                            onClick = { bitrate = b; Store.audioBitrate = b },
+                            label = { Text(if (b == 0) "Auto" else "$b kbps") },
+                            colors = FilterChipDefaults.filterChipColors(
+                                selectedContainerColor = MaterialTheme.colorScheme.primary,
+                                selectedLabelColor = Color.White
+                            )
+                        )
+                    }
+                }
+                Text(
+                    if (bitrate == 0) "Audio seul (M4A, meilleure qualité disponible)"
+                    else "Audio seul (M4A, piste source plafonnée à $bitrate kbps)",
+                    fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
             }
         }
 
