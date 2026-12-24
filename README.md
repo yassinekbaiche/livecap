@@ -53,7 +53,10 @@ Page de présentation : https://yassinekbaiche.github.io/livecap/
   - `./gradlew assembleDebug` produit `app-debug.apk` (test local) ;
   - `./gradlew assembleRelease` produit un APK release signé
     (`app-release.apk`), avec `android-app/keystore.properties` non versionné
-    (`storeFile`, `storePassword`, `keyAlias`, `keyPassword`) ;
+    (`storeFile`, `storePassword`, `keyAlias`, `keyPassword`). La clé release
+    est aussi conservée dans les secrets GitHub du dépôt et le workflow
+    « Android release » (`workflow_dispatch`) reconstruit un APK signé sans
+    clé locale ;
   - `LIVECAP_BUILD_PYTHON` permet de choisir le Python de build Chaquopy
     (`yt-dlp` est épinglé dans `app/build.gradle`).
 
@@ -91,8 +94,9 @@ SHA-256 vérifiée) est téléchargé automatiquement s'il est absent.
 
 **Sur Android**
 1. Installer `LiveCap.apk` (autoriser l'installation depuis le navigateur/fichiers si demandé).
-   Les mises à jour s'installent directement par-dessus l'ancienne version
-   (même signature, réglages et historique conservés), sans désinstallation.
+   Une seule désinstallation est nécessaire si une version ≤ 1.0.11 signée
+   avec l'ancienne clé debug est installée : la 1.0.11 utilise une clé release
+   dédiée. Les mises à jour suivantes s'installent directement par-dessus.
 2. Dans l'onglet **Réglages**, ajouter vos chaînes (`@pseudo`, ID `UC…` ou URL)
 3. Cliquer **REC** (ou activer le démarrage automatique de la surveillance au lancement)
 4. Pour un téléchargement long écran éteint : autoriser **Batterie illimitée**
