@@ -91,8 +91,8 @@ SHA-256 vérifiée) est téléchargé automatiquement s'il est absent.
 
 **Sur Android**
 1. Installer `LiveCap.apk` (autoriser l'installation depuis le navigateur/fichiers si demandé).
-   Si une ancienne version debug (≤ 1.0.10) est installée, la désinstaller
-   d'abord : l'APK 1.0.11 est signé avec une clé release dédiée.
+   Les mises à jour s'installent directement par-dessus l'ancienne version
+   (même signature, réglages et historique conservés), sans désinstallation.
 2. Dans l'onglet **Réglages**, ajouter vos chaînes (`@pseudo`, ID `UC…` ou URL)
 3. Cliquer **REC** (ou activer le démarrage automatique de la surveillance au lancement)
 4. Pour un téléchargement long écran éteint : autoriser **Batterie illimitée**
