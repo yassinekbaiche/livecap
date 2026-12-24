@@ -53,7 +53,18 @@ object LiveCapBus {
         try {
             val ctx = context ?: Store.appContext ?: return
             synchronized(this) {
-                File(ctx.filesDir, "livecap.log").appendText(
+                val logFile = File(ctx.filesDir, "livecap.log")
+                // Rotation simple : au-dela de ~300 Ko on ne garde que la
+                // moitie recente (coupee sur un debut de ligne).
+                if (logFile.exists() && logFile.length() > 300_000L) {
+                    val data = logFile.readBytes()
+                    val cut = (data.size - 150_000).coerceAtLeast(0)
+                    var start = cut
+                    while (start < data.size && data[start] != '\n'.code.toByte()) start++
+                    if (start < data.size) start++
+                    logFile.writeBytes(data.copyOfRange(start, data.size))
+                }
+                logFile.appendText(
                     "[${SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.getDefault()).format(Date())}] $msg\n"
                 )
             }

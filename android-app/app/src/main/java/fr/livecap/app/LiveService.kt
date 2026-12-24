@@ -68,6 +68,7 @@ class LiveService : LifecycleService() {
     private var pausedRequest: DownloadRequest? = null
     private val control = DownloadControl()
     private val activeIds = mutableSetOf<String>()
+    private val downloadLock = Any()
     private var pollThread: Thread? = null
     private val manualExecutor = Executors.newSingleThreadExecutor()
     private var wakeLock: PowerManager.WakeLock? = null
@@ -123,8 +124,6 @@ class LiveService : LifecycleService() {
             }
             ACTION_MANUAL -> {
                 startForegroundCompat(buildNotification("Téléchargement manuel…", ""))
-                control.stopRequested = false
-                control.pauseRequested = false
                 val url = intent.getStringExtra(EXTRA_URL).orEmpty()
                 if (url.isNotBlank()) {
                     manualExecutor.execute { handleManual(url) }
@@ -133,8 +132,6 @@ class LiveService : LifecycleService() {
             }
             else -> {
                 startForegroundCompat(buildNotification("Surveillance en cours", "Vérification des chaînes…"))
-                control.stopRequested = false
-                control.pauseRequested = false
                 startPollLoopIfNeeded()
                 return START_STICKY
             }
@@ -307,6 +304,14 @@ class LiveService : LifecycleService() {
     }
 
     private fun doDownload(req: DownloadRequest) {
+        // Un seul telechargement a la fois (surveillance et manuel partagent
+        // l'etat UI et les boutons Pause/STOP).
+        synchronized(downloadLock) {
+            doDownloadLocked(req)
+        }
+    }
+
+    private fun doDownloadLocked(req: DownloadRequest) {
         synchronized(activeIds) {
             if (!activeIds.add(req.videoId)) return
         }
@@ -536,14 +541,22 @@ class LiveService : LifecycleService() {
                 LiveCapBus.log("Copie Téléchargements impossible : insertion MediaStore refusée", this)
                 return null
             }
-            resolver.openOutputStream(uri)?.use { out ->
-                file.inputStream().use { it.copyTo(out) }
-            } ?: return null
-            val done = android.content.ContentValues().apply {
-                put(MediaStore.MediaColumns.IS_PENDING, 0)
+            try {
+                val out = resolver.openOutputStream(uri)
+                    ?: throw IllegalStateException("flux de sortie nul")
+                out.use { os -> file.inputStream().use { it.copyTo(os) } }
+                val done = android.content.ContentValues().apply {
+                    put(MediaStore.MediaColumns.IS_PENDING, 0)
+                }
+                resolver.update(uri, done, null, null)
+                return uri.toString()
+            } catch (e: Exception) {
+                try {
+                    resolver.delete(uri, null, null)
+                } catch (_: Exception) {
+                }
+                throw e
             }
-            resolver.update(uri, done, null, null)
-            return uri.toString()
         } catch (e: Exception) {
             LiveCapBus.log("Copie vers Téléchargements impossible : ${e.message} (fichier conservé dans le dossier de l'app)", this)
             return null

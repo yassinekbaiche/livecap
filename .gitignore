@@ -22,6 +22,11 @@ recording-state.png
 recover_tail.sh
 notify_on_finish.sh
 
+# Signature Android (cle locale, jamais versionnee)
+*.jks
+*.keystore
+keystore.properties
+
 # Artefacts de build
 __pycache__/
 *.pyc

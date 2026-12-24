@@ -144,6 +144,10 @@ class MainActivity : ComponentActivity() {
     }
 }
 
+private fun jsRuntimePath(context: Context): String =
+    File(context.applicationInfo.nativeLibraryDir, "libqjs.so")
+        .takeIf { it.exists() }?.absolutePath.orEmpty()
+
 private fun sendAction(context: Context, action: String, url: String? = null) {
     val intent = Intent(context, LiveService::class.java).setAction(action)
     if (url != null) intent.putExtra(LiveService.EXTRA_URL, url)
@@ -334,12 +338,19 @@ private fun SurveillanceTab(onOpenSettings: () -> Unit = {}) {
     }
 
     val channels = remember { Store.loadChannels() }
-    val channelLabel = channels.firstOrNull()?.label ?: "Aucune chaîne"
+    val activeChannel = if (state.downloading || state.paused) {
+        channels.firstOrNull { it.label == state.channelName || it.id == state.channelName }
+    } else null
+    val channelLabel = if ((state.downloading || state.paused) && state.channelName.isNotBlank()) {
+        state.channelName
+    } else {
+        channels.firstOrNull()?.label ?: "Aucune chaîne"
+    }
     val thumbUrl = if (state.thumbVideoId.isNotBlank()) {
         "https://i.ytimg.com/vi/${state.thumbVideoId}/maxresdefault.jpg"
     } else null
     val thumb = rememberBitmap(thumbUrl)
-    val avatar = rememberChannelAvatar(channels.firstOrNull()?.id)
+    val avatar = rememberChannelAvatar((activeChannel ?: channels.firstOrNull())?.id)
 
     Column(
         modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()),
@@ -664,7 +675,7 @@ private fun DownloadsTab() {
                                 OutlinedButton(onClick = {
                                     openPublicDownloads(context)
                                 }) { Text("Dossier") }
-                                Button(onClick = { playFile(context, rec.filename) }) { Text("Lire") }
+                                Button(onClick = { playFile(context, rec) }) { Text("Lire") }
                                 OutlinedButton(onClick = { toDelete = rec }) { Text("Supprimer") }
                             }
                         }
@@ -751,14 +762,22 @@ private fun copyFileToDownloads(context: Context, file: File, kind: String): Str
             LiveCapBus.log("Copie Téléchargements impossible : insertion MediaStore refusée", context)
             return null
         }
-        resolver.openOutputStream(uri)?.use { out ->
-            file.inputStream().use { it.copyTo(out) }
-        } ?: return null
-        val done = android.content.ContentValues().apply {
-            put(MediaStore.MediaColumns.IS_PENDING, 0)
+        try {
+            val out = resolver.openOutputStream(uri)
+                ?: throw IllegalStateException("flux de sortie nul")
+            out.use { os -> file.inputStream().use { it.copyTo(os) } }
+            val done = android.content.ContentValues().apply {
+                put(MediaStore.MediaColumns.IS_PENDING, 0)
+            }
+            resolver.update(uri, done, null, null)
+            return uri.toString()
+        } catch (e: Exception) {
+            try {
+                resolver.delete(uri, null, null)
+            } catch (_: Exception) {
+            }
+            throw e
         }
-        resolver.update(uri, done, null, null)
-        return uri.toString()
     } catch (e: Exception) {
         LiveCapBus.log("Copie Téléchargements impossible : ${e.message}", context)
         return null
@@ -767,30 +786,33 @@ private fun copyFileToDownloads(context: Context, file: File, kind: String): Str
 
 /** Recopie dans Téléchargements/LiveCap les anciens fichiers restés dans le dossier de l'app. */
 private fun migrateOldFiles(context: Context) {
-    val records = Store.loadHistory(context)
-    var changed = false
-    val updated = records.map { rec ->
-        if (rec.downloadsUri == null) {
-            val f = File(Store.downloadDir(context), rec.filename)
-            if (f.exists()) {
-                val uri = copyFileToDownloads(context, f, rec.kind)
-                if (uri != null) {
-                    changed = true
-                    LiveCapBus.log("Ancien fichier copié dans Téléchargements/LiveCap : ${rec.filename}", context)
-                    rec.copy(downloadsUri = uri)
-                } else rec
-            } else rec
-        } else rec
+    val updated = Store.loadHistory(context).toMutableList()
+    for (i in updated.indices) {
+        val rec = updated[i]
+        if (rec.downloadsUri != null) continue
+        val f = File(Store.downloadDir(context), rec.filename)
+        if (!f.exists()) continue
+        val uri = copyFileToDownloads(context, f, rec.kind) ?: continue
+        // Sauvegarde immediate apres chaque copie : un crash ne provoque pas
+        // de doublon public au prochain lancement.
+        updated[i] = rec.copy(downloadsUri = uri)
+        Store.saveHistory(context, updated)
+        LiveCapBus.log("Ancien fichier copié dans Téléchargements/LiveCap : ${rec.filename}", context)
     }
-    if (changed) Store.saveHistory(context, updated)
 }
 
-private fun playFile(context: Context, filename: String) {
+private fun playFile(context: Context, rec: HistoryRecord) {
     try {
-        val file = File(Store.downloadDir(context), filename)
-        if (!file.exists()) return
-        val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
-        val mime = when (file.extension.lowercase()) {
+        val file = File(Store.downloadDir(context), rec.filename)
+        val uri = if (file.exists()) {
+            FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
+        } else {
+            // Le fichier interne a ete nettoye/supprime : on lit directement
+            // la copie publique Téléchargements/LiveCap.
+            rec.downloadsUri?.let { Uri.parse(it) } ?: return
+        }
+        val ext = rec.filename.substringAfterLast('.', "").lowercase()
+        val mime = when (ext) {
             "mp3" -> "audio/mpeg"
             "m4a" -> "audio/mp4"
             "mp4" -> "video/mp4"
@@ -926,7 +948,7 @@ private fun SettingsTab() {
                             scope.launch {
                                 val fetched = withContext(Dispatchers.IO) {
                                     try {
-                                        YtBridge.checkLive(Store.channelLiveUrl(raw)).channel
+                                        YtBridge.checkLive(Store.channelLiveUrl(raw), jsRuntimePath(context)).channel
                                     } catch (_: Exception) {
                                         ""
                                     }

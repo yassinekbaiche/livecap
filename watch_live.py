@@ -142,7 +142,7 @@ def check_live(url: str):
              "--print", "channel=%(channel)s",
              "--print", "release=%(release_timestamp)s",
              "--print", "title=%(title)s",
-             url],
+             "--", url],
             capture_output=True, text=True, timeout=90,
         )
     except Exception as e:
@@ -198,6 +198,29 @@ def probe_duration(path: Path):
         return None
 
 
+def media_valid(path: Path) -> bool:
+    """Verifie qu'un fichier final est lisible (pas un partiel tronque)."""
+    try:
+        if not path.exists() or path.stat().st_size <= 0:
+            return False
+    except OSError:
+        return False
+    if not shutil.which("ffprobe"):
+        return True
+    dur = probe_duration(path)
+    return dur is not None and dur > 0.5
+
+
+def rename_partial(path: Path, stem: str, suffix: str) -> Path:
+    backup = path.with_name(f"{stem}_{suffix}{path.suffix}")
+    counter = 2
+    while backup.exists():
+        backup = path.with_name(f"{stem}_{suffix}{counter}{path.suffix}")
+        counter += 1
+    path.rename(backup)
+    return backup
+
+
 def append_history(record: dict) -> None:
     try:
         with HISTORY_FILE.open("a") as f:
@@ -237,13 +260,13 @@ def download(meta: dict, channel_entry: dict) -> bool:
                       f"/b[height<={height}]/best[height<={height}]")
         args = [*ytdlp_cmd(), "--live-from-start",
                 "-f", fmt_string, "--merge-output-format", "mp4",
-                "--no-part", "--restrict-filenames", "-o", template, url]
+                "--no-part", "--restrict-filenames", "-o", template, "--", url]
     else:
         label = "MP3"
         args = [*ytdlp_cmd(), "--live-from-start", "-x",
                 "--audio-format", "mp3", "--audio-quality", settings["bitrate"],
                 "-f", "234/bestaudio/best",
-                "--no-part", "--restrict-filenames", "-o", template, url]
+                "--no-part", "--restrict-filenames", "-o", template, "--", url]
 
     log(f"LIVE DETECTE : {video_id} -> telechargement {label} lance")
     log(f"SUIVI id={video_id} debut={release_ts} chaine={channel_name}")
@@ -251,16 +274,20 @@ def download(meta: dict, channel_entry: dict) -> bool:
     r = subprocess.run(args, cwd=download_dir)
 
     final = final_file(video_id, ext, download_dir)
+    if final is not None and final.exists() and not media_valid(final):
+        # Fichier final tronque/corrompu (crash, coupure) : on le met de cote
+        # pour ne pas le livrer ni le considerer comme deja telecharge.
+        backup = rename_partial(final, stem, "incomplet")
+        log(f"fichier incomplet mis de cote sous {backup.name} ; "
+            "le live sera retente au prochain cycle")
+        notify("Téléchargement interrompu",
+               f"{channel_name} : fichier incomplet conservé, nouvel essai automatique")
+        return False
     if final is not None and final.exists() and r.returncode != 0:
         # yt-dlp a pu convertir un partiel malgre l'erreur (ex. 503 sur des
         # fragments) : si le live tourne encore, ce n'est pas un succes.
         if check_live(url) is not None:
-            backup = final.with_name(f"{stem}_partiel.{ext}")
-            counter = 2
-            while backup.exists():
-                backup = final.with_name(f"{stem}_partiel{counter}.{ext}")
-                counter += 1
-            final.rename(backup)
+            backup = rename_partial(final, stem, "partiel")
             log(f"fichier incomplet conserve sous {backup.name} ; "
                 "le live sera retente au prochain cycle")
             notify("Téléchargement interrompu",
@@ -313,6 +340,9 @@ def main() -> int:
                 ext = "mp4" if settings["format"] == "mp4" else "mp3"
                 final = final_file(video_id, ext, download_dir) \
                     if download_dir.exists() else None
+                if final is not None and not media_valid(final):
+                    log(f"fichier existant invalide ignore : {final.name} (nouvel essai)")
+                    final = None
                 if video_id in done or final is not None:
                     log(f"live {video_id} deja telecharge, ignore")
                 elif download(meta, entry):

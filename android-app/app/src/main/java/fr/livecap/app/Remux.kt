@@ -55,7 +55,17 @@ fun remuxMp4(videoFile: File, audioFile: File, output: File): Boolean {
     val aEx = MediaExtractor()
     var muxer: MediaMuxer? = null
     var started = false
+    var done = false
+    // Remux atomique : on ecrit dans un fichier temporaire puis on renomme.
+    // Un crash pendant le remux laisse un .tmp (ignore) au lieu d'un MP4
+    // tronque qui serait pris pour un fichier valide au redemarrage.
+    val tmp = File(output.parentFile, output.name + ".tmp")
     try {
+        try {
+            if (tmp.exists()) tmp.delete()
+            if (output.exists()) output.delete()
+        } catch (_: Exception) {
+        }
         vEx.setDataSource(videoFile.absolutePath)
         aEx.setDataSource(audioFile.absolutePath)
         val vTrack = findTrack(vEx, "video/")
@@ -77,7 +87,7 @@ fun remuxMp4(videoFile: File, audioFile: File, output: File): Boolean {
         val vSrc = TrackSrc(vEx, "video/", bufferFor(vEx.getTrackFormat(vTrack)))
         val aSrc = TrackSrc(aEx, "audio/", bufferFor(aEx.getTrackFormat(aTrack)))
 
-        muxer = MediaMuxer(output.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
+        muxer = MediaMuxer(tmp.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
         vSrc.muxTrack = muxer.addTrack(vEx.getTrackFormat(vTrack))
         aSrc.muxTrack = muxer.addTrack(aEx.getTrackFormat(aTrack))
         vEx.selectTrack(vTrack)
@@ -110,14 +120,17 @@ fun remuxMp4(videoFile: File, audioFile: File, output: File): Boolean {
         started = false
         muxer.release()
         muxer = null
+        if (!tmp.exists() || tmp.length() <= 0L) return false
+        if (output.exists()) output.delete()
+        if (!tmp.renameTo(output)) {
+            tmp.copyTo(output, overwrite = true)
+            tmp.delete()
+        }
+        done = output.exists() && output.length() > 0
         LiveCapBus.log("Fusion MP4 : $samples samples écrits", null)
-        return output.exists() && output.length() > 0
+        return done
     } catch (e: Exception) {
         LiveCapBus.log("Fusion MP4 impossible : ${e.message}", null)
-        try {
-            if (output.exists()) output.delete()
-        } catch (_: Exception) {
-        }
         return false
     } finally {
         try {
@@ -127,6 +140,12 @@ fun remuxMp4(videoFile: File, audioFile: File, output: File): Boolean {
         try {
             muxer?.release()
         } catch (_: Exception) {
+        }
+        if (!done) {
+            try {
+                if (tmp.exists()) tmp.delete()
+            } catch (_: Exception) {
+            }
         }
         try {
             vEx.release()

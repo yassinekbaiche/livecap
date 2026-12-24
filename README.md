@@ -50,7 +50,12 @@ Page de présentation : https://yassinekbaiche.github.io/livecap/
 **Android**
 - Android 10+ — APK prêt à installer ci-dessus, ou à construire depuis
   `android-app/` (JDK 17 + SDK Android 35 + Gradle) :
-  `./gradlew assembleDebug` produit `app-debug.apk`
+  - `./gradlew assembleDebug` produit `app-debug.apk` (test local) ;
+  - `./gradlew assembleRelease` produit un APK release signé
+    (`app-release.apk`), avec `android-app/keystore.properties` non versionné
+    (`storeFile`, `storePassword`, `keyAlias`, `keyPassword`) ;
+  - `LIVECAP_BUILD_PYTHON` permet de choisir le Python de build Chaquopy
+    (`yt-dlp` est épinglé dans `app/build.gradle`).
 
 Créer le conteneur d'outils (une seule fois) :
 
@@ -71,8 +76,8 @@ LIVEAPP_VENV=/tmp/livecap-venv bash app/build_appimage.sh
 
 Le script produit `LiveCap.AppImage` à la racine du dépôt, l'installe dans
 `~/Applications`, et ajoute l'entrée de menu correspondante (épinglable
-dans la barre des tâches). `appimagetool` est téléchargé automatiquement
-s'il est absent.
+dans la barre des tâches). `appimagetool` (release 1.9.1, empreinte
+SHA-256 vérifiée) est téléchargé automatiquement s'il est absent.
 
 ## Utilisation
 
@@ -85,7 +90,9 @@ s'il est absent.
    `~/Téléchargements`), nommés par la date de début du live
 
 **Sur Android**
-1. Installer `LiveCap.apk` (autoriser l'installation depuis le navigateur/fichiers si demandé)
+1. Installer `LiveCap.apk` (autoriser l'installation depuis le navigateur/fichiers si demandé).
+   Si une ancienne version debug (≤ 1.0.10) est installée, la désinstaller
+   d'abord : l'APK 1.0.11 est signé avec une clé release dédiée.
 2. Dans l'onglet **Réglages**, ajouter vos chaînes (`@pseudo`, ID `UC…` ou URL)
 3. Cliquer **REC** (ou activer le démarrage automatique de la surveillance au lancement)
 4. Pour un téléchargement long écran éteint : autoriser **Batterie illimitée**

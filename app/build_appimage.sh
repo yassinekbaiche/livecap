@@ -9,6 +9,9 @@ PROJECT_DIR="$(cd "$APP_DIR/.." && pwd)"
 BUILD_DIR="${LIVEAPP_BUILD:-/tmp/opencode/liveapp-build}"
 VENV="${LIVEAPP_VENV:-/tmp/opencode/liveapp-venv}"
 APPDIMAGETOOL_CACHE="/tmp/opencode/appimagetool-x86_64.AppImage"
+# Release figee + empreinte SHA-256 de l'asset (pas de telechargement non verifie).
+APPIMAGETOOL_URL="https://github.com/AppImage/appimagetool/releases/download/1.9.1/appimagetool-x86_64.AppImage"
+APPIMAGETOOL_SHA256="ed4ce84f0d9caff66f50bcca6ff6f35aae54ce8135408b3fa33abfc3cb384eb0"
 APPDIR="$BUILD_DIR/AppDir"
 OUTPUT="$PROJECT_DIR/LiveCap.AppImage"
 
@@ -68,10 +71,15 @@ fi
 if [ -z "$TOOL" ]; then
     if [ ! -x "$APPDIMAGETOOL_CACHE" ]; then
         echo "Telechargement d'appimagetool…"
-        curl -fL -o "$APPDIMAGETOOL_CACHE" \
-            "https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage"
-        chmod +x "$APPDIMAGETOOL_CACHE"
+        curl -fL -o "$APPDIMAGETOOL_CACHE" "$APPIMAGETOOL_URL"
     fi
+    ACTUAL_SHA256="$(sha256sum "$APPDIMAGETOOL_CACHE" | awk '{print $1}')"
+    if [ "$ACTUAL_SHA256" != "$APPIMAGETOOL_SHA256" ]; then
+        echo "ERREUR : empreinte SHA-256 d'appimagetool incorrecte ($ACTUAL_SHA256)" >&2
+        rm -f "$APPDIMAGETOOL_CACHE"
+        exit 1
+    fi
+    chmod +x "$APPDIMAGETOOL_CACHE"
     EXTRACT_DIR="/tmp/opencode/appimagetool-extract"
     if [ ! -x "$EXTRACT_DIR/squashfs-root/AppRun" ]; then
         mkdir -p "$EXTRACT_DIR"

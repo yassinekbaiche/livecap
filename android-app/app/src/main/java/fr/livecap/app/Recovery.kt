@@ -101,9 +101,9 @@ object Recovery {
             val v = vTracks.maxByOrNull { it.length() }!!
             val a = aTracks.maxByOrNull { it.length() }!!
             val out = File(dir, "$stem.mp4")
-            if (!out.exists() || out.length() == 0L) {
-                if (!remuxMp4(v, a, out)) return false
-            }
+            // Toujours refaire le remux depuis les pistes : un ancien MP4
+            // laisse par un crash peut etre tronque.
+            if (!remuxMp4(v, a, out)) return false
             finalFile = out
             kind = "video"
         } else if (mains.isNotEmpty()) {
@@ -181,12 +181,20 @@ object Recovery {
             val uri = resolver.insert(
                 MediaStore.Downloads.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY), values
             ) ?: return null
-            resolver.openOutputStream(uri)?.use { out ->
-                file.inputStream().use { it.copyTo(out) }
-            } ?: return null
-            val done = ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) }
-            resolver.update(uri, done, null, null)
-            return uri.toString()
+            try {
+                val out = resolver.openOutputStream(uri)
+                    ?: throw IllegalStateException("flux de sortie nul")
+                out.use { os -> file.inputStream().use { it.copyTo(os) } }
+                val done = ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) }
+                resolver.update(uri, done, null, null)
+                return uri.toString()
+            } catch (e: Exception) {
+                try {
+                    resolver.delete(uri, null, null)
+                } catch (_: Exception) {
+                }
+                throw e
+            }
         } catch (e: Exception) {
             LiveCapBus.log(
                 "Copie vers Téléchargements impossible : ${e.message} (fichier conservé dans le dossier de l'app)",

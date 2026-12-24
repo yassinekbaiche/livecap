@@ -162,6 +162,37 @@ def find_pids(pattern):
     return pids
 
 
+def find_download_pids(extra_pattern=None):
+    """PID des telechargements yt-dlp lances par LiveCap uniquement :
+    option --live-from-start, repertoire de travail dans DOWNLOAD_DIR (et
+    motif supplementaire optionnel, ex. un telechargement manuel precis).
+    Evite de tuer un yt-dlp lance dans un terminal ou par une autre app."""
+    try:
+        target = DOWNLOAD_DIR.resolve()
+    except Exception:
+        target = DOWNLOAD_DIR
+    pids = []
+    for entry in Path("/proc").iterdir():
+        if not entry.name.isdigit():
+            continue
+        pid = int(entry.name)
+        if pid == os.getpid():
+            continue
+        try:
+            cmdline = (entry / "cmdline").read_bytes().replace(
+                b"\0", b" ").decode("utf-8", "replace")
+            if "--live-from-start" not in cmdline or "yt-dlp" not in cmdline:
+                continue
+            if extra_pattern and extra_pattern not in cmdline:
+                continue
+            cwd = (entry / "cwd").resolve()
+            if cwd == target or target in cwd.parents:
+                pids.append(pid)
+        except (OSError, PermissionError):
+            continue
+    return pids
+
+
 def watcher_alive():
     return bool(find_pids(WATCHER))
 
@@ -279,7 +310,7 @@ class LiveTestThread(QThread):
                  "--print", "id=%(id)s", "--print", "status=%(live_status)s",
                  "--print", "channel=%(channel)s",
                  "--print", "release=%(release_timestamp)s",
-                 "--print", "title=%(title)s", self.url],
+                 "--print", "title=%(title)s", "--", self.url],
                 capture_output=True, text=True, timeout=90, env=clean_env())
             meta = {}
             for line in r.stdout.splitlines():
@@ -323,7 +354,7 @@ class LivePollThread(QThread):
                      "--skip-download", "--no-playlist",
                      "--print", "id=%(id)s", "--print", "status=%(live_status)s",
                      "--print", "channel=%(channel)s",
-                     "--print", "release=%(release_timestamp)s", url],
+                     "--print", "release=%(release_timestamp)s", "--", url],
                     capture_output=True, text=True, timeout=90, env=clean_env())
                 meta = {}
                 for line in r.stdout.splitlines():
@@ -1201,7 +1232,7 @@ class MainWindow(QMainWindow):
         self.add_log("Chaîne retirée de la surveillance.")
 
     def toggle_pause(self):
-        pids = find_pids("live-from-start")
+        pids = find_download_pids()
         if not pids:
             self.add_log("Rien à mettre en pause pour le moment.")
             return
@@ -1393,7 +1424,7 @@ class MainWindow(QMainWindow):
                 return
         self._really_quitting = True
         # Degeler puis arreter surveillance et telechargements
-        for pid in find_pids("live-from-start"):
+        for pid in find_download_pids():
             try:
                 os.kill(pid, signal.SIGCONT)
             except (ProcessLookupError, PermissionError):
@@ -1407,7 +1438,7 @@ class MainWindow(QMainWindow):
                 self.manual_proc.terminate()
             except Exception:
                 pass
-        for pid in find_pids("live-from-start"):
+        for pid in find_download_pids():
             try:
                 os.kill(pid, signal.SIGTERM)
             except (ProcessLookupError, PermissionError):
@@ -1543,12 +1574,8 @@ class MainWindow(QMainWindow):
             return
         self.add_log("Annulation du téléchargement manuel…")
         # Degeler puis arreter uniquement le yt-dlp de ce telechargement
-        patterns = ["live-from-start"]
-        if self._manual_id:
-            patterns.append(str(self._manual_id))
-        pids = set()
-        for pat in patterns:
-            pids.update(find_pids(pat))
+        pids = find_download_pids(
+            f"manuel_live_{self._manual_id}" if self._manual_id else "manuel_live_")
         for pid in pids:
             try:
                 os.kill(pid, signal.SIGCONT)
@@ -1748,7 +1775,7 @@ class MainWindow(QMainWindow):
 
     def stop_watcher(self):
         if self.paused:  # de-geler d'abord, sinon le SIGTERM ne serait pas traite
-            for pid in find_pids("live-from-start"):
+            for pid in find_download_pids():
                 try:
                     os.kill(pid, signal.SIGCONT)
                 except (ProcessLookupError, PermissionError):
@@ -1757,7 +1784,7 @@ class MainWindow(QMainWindow):
         pids = find_pids(WATCHER)
         manual_running = bool(self.manual_proc and self.manual_proc.poll() is None)
         if pids and not manual_running:
-            pids += find_pids("live-from-start")
+            pids += find_download_pids()
         killed = 0
         for pid in pids:
             try:
@@ -1808,13 +1835,13 @@ class MainWindow(QMainWindow):
                    "--live-from-start",
                    "-f", fmt_string, "--merge-output-format", "mp4",
                    "--no-part", "--restrict-filenames",
-                   "-o", f"{stem}.%(ext)s", url]
+                   "-o", f"{stem}.%(ext)s", "--", url]
         else:
             cmd = ["distrobox", "enter", "tools", "--", "/usr/bin/yt-dlp",
                    "--live-from-start", "-x",
                    "--audio-format", "mp3", "--audio-quality", self.bitrate,
                    "-f", "234/bestaudio/best", "--no-part", "--restrict-filenames",
-                   "-o", f"{stem}.%(ext)s", url]
+                   "-o", f"{stem}.%(ext)s", "--", url]
         DOWNLOAD_DIR.mkdir(parents=True, exist_ok=True)
         self.manual_proc = subprocess.Popen(
             cmd, cwd=DOWNLOAD_DIR, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
@@ -2090,7 +2117,7 @@ class MainWindow(QMainWindow):
                 self, "Téléchargement en cours",
                 "Un téléchargement manuel est en cours. L'arrêter en fermant ?")
             if ans == QMessageBox.Yes:
-                for pid in find_pids("live-from-start"):
+                for pid in find_download_pids():
                     try:
                         os.kill(pid, signal.SIGTERM)
                     except (ProcessLookupError, PermissionError):
