@@ -169,6 +169,12 @@ class LiveService : LifecycleService() {
         running = true
         LiveCapBus.update { it.copy(running = true) }
         pollThread = Thread({
+            // Avant de relancer la surveillance : recuperer un eventuel
+            // enregistrement laisse en .part par un crash/arret force.
+            try {
+                Recovery.recoverOrphans(this)
+            } catch (_: Exception) {
+            }
             LiveCapBus.log("Surveillance démarrée (${Store.loadChannels().size} chaîne(s))", this)
             while (running) {
                 try {
@@ -264,6 +270,10 @@ class LiveService : LifecycleService() {
     }
 
     private fun handleManual(rawUrl: String) {
+        try {
+            Recovery.recoverOrphans(this)
+        } catch (_: Exception) {
+        }
         val url = rawUrl.trim()
         val isVideoLink = url.contains("watch?v=") || url.contains("youtu.be/")
         if (isVideoLink) {
@@ -433,36 +443,34 @@ class LiveService : LifecycleService() {
             "stopped" -> {
                 // Arret manuel : on finalise le fichier partiel (live
                 // enregistre) et on le livre dans Telechargements.
-                val partial = if (result.filename.isNotBlank()) File(result.filename) else null
-                if (partial != null && partial.exists() && partial.length() > 0) {
-                    val cleanName = partial.name.removeSuffix(".part")
-                    val finalFile = File(partial.parentFile, cleanName)
-                    if (partial != finalFile) {
-                        partial.copyTo(finalFile, overwrite = true)
-                        partial.delete()
-                    }
-                    File(partial.parentFile, "$cleanName.ytdl").delete()
-                    val uri = copyToDownloads(finalFile, Store.format)
-                    Store.appendHistory(
-                        this,
-                        HistoryRecord(
-                            filename = finalFile.name,
-                            kind = Store.format,
-                            size = finalFile.length(),
-                            durationSec = null,
-                            finishedAt = System.currentTimeMillis(),
-                            downloadsUri = uri,
-                            title = req.title
-                        )
+                if (!Recovery.finalizeStem(
+                        this, dir, stem, req.title.ifBlank { null }, null, "Enregistrement arrêté"
                     )
-                    LiveCapBus.log("Enregistrement arrêté : fichier finalisé (${finalFile.name})", this)
-                } else {
+                ) {
                     LiveCapBus.log("Téléchargement arrêté : fichier partiel conservé", this)
                 }
             }
             else -> {
-                LiveCapBus.log("Échec téléchargement ${req.videoId} : ${result.error.take(200)}", this)
-                notifyEvent(req.videoId.hashCode() + 2, "Échec du téléchargement", result.error.take(120))
+                // Erreur en cours de live (flux termine, reseau coupe, service
+                // tue...) : si un fichier partiel existe, on le finalise et on
+                // le livre au lieu de perdre l'enregistrement ou de l'ecraser
+                // au prochain cycle de surveillance.
+                val salvaged = Recovery.finalizeStem(
+                    this, dir, stem, req.title.ifBlank { null }, result.durationSec,
+                    "Enregistrement interrompu"
+                )
+                if (salvaged) {
+                    notifyEvent(req.videoId.hashCode() + 1, "Téléchargement prêt", "$stem (enregistrement interrompu)")
+                } else {
+                    if (Recovery.hasPartial(dir, stem)) {
+                        // Fichiers presents mais finalisation impossible
+                        // (ex. remux rate) : on empeche un nouvel essai de les
+                        // ecraser et on les garde dans le dossier de l'app.
+                        Store.markDone(req.videoId)
+                    }
+                    LiveCapBus.log("Échec téléchargement ${req.videoId} : ${result.error.take(200)}", this)
+                    notifyEvent(req.videoId.hashCode() + 2, "Échec du téléchargement", result.error.take(120))
+                }
             }
         }
 

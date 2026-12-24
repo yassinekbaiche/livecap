@@ -602,7 +602,10 @@ private fun DownloadsTab() {
     var toDelete by remember { mutableStateOf<HistoryRecord?>(null) }
 
     LaunchedEffect(Unit) {
-        withContext(Dispatchers.IO) { migrateOldFiles(context) }
+        withContext(Dispatchers.IO) {
+            Recovery.recoverOrphans(context)
+            migrateOldFiles(context)
+        }
         history = Store.loadHistory(context)
     }
     LaunchedEffect(state.downloading) {
