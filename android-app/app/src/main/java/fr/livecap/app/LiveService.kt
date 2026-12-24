@@ -680,6 +680,12 @@ class LiveService : LifecycleService() {
 
 class BootReceiver : android.content.BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent?) {
+        // Le receiver est exporte pour le systeme : n'accepter que les
+        // actions de demarrage prevues (pas de declenchement par une autre app).
+        val action = intent?.action
+        if (action != Intent.ACTION_BOOT_COMPLETED &&
+            action != "android.intent.action.QUICKBOOT_POWERON"
+        ) return
         Store.init(context)
         if (!Store.autoWatch) return
         try {

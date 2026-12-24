@@ -305,7 +305,7 @@ class LiveTestThread(QThread):
         label = "MP3"
         try:
             r = subprocess.run(
-                ["distrobox", "enter", "tools", "--", "/usr/bin/yt-dlp",
+                ["distrobox", "enter", "tools", "--", "/usr/bin/yt-dlp", "--ignore-config",
                  "--skip-download", "--no-playlist",
                  "--print", "id=%(id)s", "--print", "status=%(live_status)s",
                  "--print", "channel=%(channel)s",
@@ -350,7 +350,7 @@ class LivePollThread(QThread):
                   "id": "", "channel": label, "release_ts": 0}
             try:
                 r = subprocess.run(
-                    ["distrobox", "enter", "tools", "--", "/usr/bin/yt-dlp",
+                    ["distrobox", "enter", "tools", "--", "/usr/bin/yt-dlp", "--ignore-config",
                      "--skip-download", "--no-playlist",
                      "--print", "id=%(id)s", "--print", "status=%(live_status)s",
                      "--print", "channel=%(channel)s",
@@ -1831,13 +1831,13 @@ class MainWindow(QMainWindow):
             fmt_string = (f"bv*[height<={self.max_height}]+ba"
                           f"/bv*[height<={self.max_height}]"
                           f"/b[height<={self.max_height}]/best[height<={self.max_height}]")
-            cmd = ["distrobox", "enter", "tools", "--", "/usr/bin/yt-dlp",
+            cmd = ["distrobox", "enter", "tools", "--", "/usr/bin/yt-dlp", "--ignore-config",
                    "--live-from-start",
                    "-f", fmt_string, "--merge-output-format", "mp4",
                    "--no-part", "--restrict-filenames",
                    "-o", f"{stem}.%(ext)s", "--", url]
         else:
-            cmd = ["distrobox", "enter", "tools", "--", "/usr/bin/yt-dlp",
+            cmd = ["distrobox", "enter", "tools", "--", "/usr/bin/yt-dlp", "--ignore-config",
                    "--live-from-start", "-x",
                    "--audio-format", "mp3", "--audio-quality", self.bitrate,
                    "-f", "234/bestaudio/best", "--no-part", "--restrict-filenames",

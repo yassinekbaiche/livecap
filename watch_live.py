@@ -35,8 +35,8 @@ def ytdlp_cmd():
     """yt-dlp via le Python du conteneur directement (evite les surprises
     du shebang `env python3` selon le PATH herite)."""
     if Path(YTDLP).exists() and Path("/usr/bin/python3").exists():
-        return ["/usr/bin/python3", YTDLP]
-    return [YTDLP]
+        return ["/usr/bin/python3", YTDLP, "--ignore-config"]
+    return [YTDLP, "--ignore-config"]
 
 
 def log(msg: str) -> None:
