@@ -145,23 +145,6 @@ def clean_env():
     return env
 
 
-def find_pids(pattern):
-    try:
-        r = subprocess.run(["pgrep", "-f", pattern],
-                           capture_output=True, text=True, timeout=5)
-    except Exception:
-        return []
-    pids = []
-    for line in r.stdout.splitlines():
-        try:
-            pid = int(line.strip())
-        except ValueError:
-            continue
-        if pid != os.getpid():
-            pids.append(pid)
-    return pids
-
-
 def find_download_pids(extra_pattern=None):
     """PID des telechargements yt-dlp lances par LiveCap uniquement :
     option --live-from-start, repertoire de travail dans DOWNLOAD_DIR (et
@@ -193,8 +176,50 @@ def find_download_pids(extra_pattern=None):
     return pids
 
 
+def find_watcher_pids():
+    """PID du watcher LiveCap uniquement : interpreteur Python executant le
+    watch_live.py du projet (cwd = BASE ou chemin absolu), pas n'importe quel
+    processus dont la ligne de commande contient "watch_live.py" (editeur,
+    shell, autre script)."""
+    try:
+        base = BASE.resolve()
+        expected = (base / WATCHER).resolve()
+    except Exception:
+        base = BASE
+        expected = BASE / WATCHER
+    pids = []
+    for entry in Path("/proc").iterdir():
+        if not entry.name.isdigit():
+            continue
+        pid = int(entry.name)
+        if pid == os.getpid():
+            continue
+        try:
+            raw = (entry / "cmdline").read_bytes().split(b"\0")
+            args = [a.decode("utf-8", "replace") for a in raw if a]
+            if len(args) < 2:
+                continue
+            has_python = any(
+                Path(a).name.startswith("python") for a in args[:-1]
+            )
+            if not has_python:
+                continue
+            script = args[-1]
+            if Path(script).name != WATCHER:
+                continue
+            script_path = Path(script)
+            if not script_path.is_absolute():
+                script_path = (entry / "cwd").resolve() / script_path
+            if script_path.resolve() != expected:
+                continue
+            pids.append(pid)
+        except (OSError, PermissionError):
+            continue
+    return pids
+
+
 def watcher_alive():
-    return bool(find_pids(WATCHER))
+    return bool(find_watcher_pids())
 
 
 # ---------------------------------------------------------------------------
@@ -1781,7 +1806,7 @@ class MainWindow(QMainWindow):
                 except (ProcessLookupError, PermissionError):
                     pass
             self.paused = False
-        pids = find_pids(WATCHER)
+        pids = find_watcher_pids()
         manual_running = bool(self.manual_proc and self.manual_proc.poll() is None)
         if pids and not manual_running:
             pids += find_download_pids()
