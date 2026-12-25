@@ -49,7 +49,7 @@ Page de présentation : https://yassinekbaiche.github.io/livecap/
 
 **Android**
 - Android 10+ — APK prêt à installer ci-dessus, ou à construire depuis
-  `android-app/` (JDK 17 + SDK Android 35 + Gradle) :
+  `android-app/` (JDK 17 + SDK Android 35 + build-tools 36 + Gradle 9.9.4) :
   - `./gradlew assembleDebug` produit `app-debug.apk` (test local) ;
   - `./gradlew assembleRelease` produit un APK release signé
     (`app-release.apk`), avec `android-app/keystore.properties` non versionné
@@ -57,8 +57,9 @@ Page de présentation : https://yassinekbaiche.github.io/livecap/
     est aussi conservée dans les secrets GitHub du dépôt et le workflow
     « Android release » (`workflow_dispatch`) reconstruit un APK signé sans
     clé locale ;
-  - `LIVECAP_BUILD_PYTHON` permet de choisir le Python de build Chaquopy
-    (`yt-dlp` est épinglé dans `app/build.gradle`).
+  - `LIVECAP_BUILD_PYTHON` permet de choisir le Python 3.12 de build Chaquopy
+    (même version majeure/mineure que Python embarqué dans l'APK ; `yt-dlp`
+    est épinglé dans `app/build.gradle`).
 
 Créer le conteneur d'outils (une seule fois) :
 
