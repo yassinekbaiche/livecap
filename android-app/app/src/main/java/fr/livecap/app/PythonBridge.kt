@@ -12,13 +12,18 @@ data class LiveInfo(
 )
 
 data class DownloadResult(
-    val status: String = "error", // done | done_remux | paused | stopped | error
+    val status: String = "error", // done | done_remux | paused | stopped | stopped_remux | error
     val filename: String = "",
     val videoFilename: String = "",
     val audioFilename: String = "",
     val durationSec: Long? = null,
     val title: String = "",
-    val error: String = ""
+    val error: String = "",
+    val stopReason: String = "",
+    val logTail: String = "",
+    val attempts: Int = 0,
+    val videoFragments: Long = 0,
+    val audioFragments: Long = 0
 )
 
 class DownloadControl {
@@ -29,10 +34,19 @@ class DownloadControl {
 }
 
 class ProgressReporter(
-    private val cb: (percent: Double, downloaded: Long, total: Long, speed: Double) -> Unit
+    private val cb: (percent: Double, downloaded: Long, total: Long, speed: Double) -> Unit,
+    private val logCb: (String) -> Unit = {}
 ) {
     fun onProgress(percent: Double, downloaded: Long, total: Long, speed: Double) {
         cb(percent, downloaded, total, speed)
+    }
+
+    /** Messages de diagnostic envoye par Python (coupure, reprise, format...). */
+    fun onLog(message: String) {
+        try {
+            logCb(message)
+        } catch (_: Exception) {
+        }
     }
 }
 
@@ -63,11 +77,15 @@ object YtBridge {
         control: DownloadControl,
         reporter: ProgressReporter,
         jsRuntimePath: String = "",
-        bitrate: Int = 0
+        bitrate: Int = 0,
+        liveExpected: Boolean = false
     ): DownloadResult {
         synchronized(lock) {
             val raw = Python.getInstance().getModule("yt")
-                .callAttr("download", url, outTmpl, height, mode, reporter, control, jsRuntimePath, bitrate)
+                .callAttr(
+                    "download", url, outTmpl, height, mode, reporter, control,
+                    jsRuntimePath, bitrate, liveExpected
+                )
                 .toString()
             val o = JSONObject(raw)
             return DownloadResult(
@@ -77,7 +95,12 @@ object YtBridge {
                 audioFilename = o.optString("audio_filename"),
                 durationSec = if (o.has("duration") && !o.isNull("duration")) o.optLong("duration") else null,
                 title = o.optString("title"),
-                error = o.optString("error")
+                error = o.optString("error"),
+                stopReason = o.optString("stop_reason"),
+                logTail = o.optString("log_tail"),
+                attempts = o.optInt("attempts"),
+                videoFragments = o.optLong("video_fragments"),
+                audioFragments = o.optLong("audio_fragments")
             )
         }
     }

@@ -968,13 +968,73 @@ private fun SettingsTab() {
     }
 }
 
+private fun prepareJournalShare(context: Context): File? {
+    return try {
+        val dir = File(context.cacheDir, "exports").apply { mkdirs() }
+        val stamp = SimpleDateFormat("yyyyMMdd-HHmmss", Locale.getDefault()).format(Date())
+        val out = File(dir, "livecap-journal-$stamp.txt")
+        val pkg = context.packageManager.getPackageInfo(context.packageName, 0)
+        @Suppress("DEPRECATION")
+        val code = if (Build.VERSION.SDK_INT >= 28) pkg.longVersionCode else pkg.versionCode
+        val quality = if (Store.format == "video") {
+            "vidéo ≤ ${Store.height}p"
+        } else {
+            "audio ${if (Store.audioBitrate > 0) "≤ ${Store.audioBitrate} kbps" else "auto"}"
+        }
+        val header = buildString {
+            appendLine("LiveCap — journal de diagnostic")
+            appendLine("Date : ${SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.getDefault()).format(Date())}")
+            appendLine("Version : ${pkg.versionName} ($code)")
+            appendLine("Appareil : ${Build.MANUFACTURER} ${Build.MODEL} · Android ${Build.VERSION.RELEASE} (SDK ${Build.VERSION.SDK_INT})")
+            appendLine("Format : ${Store.format} · $quality · vérif toutes les ${Store.checkIntervalSec} s")
+            appendLine("---")
+        }
+        val src = File(context.filesDir, "livecap.log")
+        val body = if (src.exists() && src.length() > 0) {
+            src.readText()
+        } else {
+            LiveCapBus.state.value.logLines.joinToString("\n")
+        }
+        out.writeText(header + body)
+        if (body.isNotBlank() && !body.endsWith("\n")) out.appendText("\n")
+        out
+    } catch (_: Exception) {
+        null
+    }
+}
+
 @Composable
 private fun JournalTab() {
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     val state by LiveCapBus.state.collectAsStateWithLifecycle()
     Column(modifier = Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             Text("Journal", fontWeight = FontWeight.Bold, fontSize = 16.sp, modifier = Modifier.weight(1f))
+            OutlinedButton(onClick = {
+                scope.launch {
+                    val file = withContext(Dispatchers.IO) { prepareJournalShare(context) }
+                    if (file == null) {
+                        LiveCapBus.log("Export du journal impossible", context)
+                        return@launch
+                    }
+                    try {
+                        val uri = FileProvider.getUriForFile(
+                            context, "${context.packageName}.fileprovider", file
+                        )
+                        val send = Intent(Intent.ACTION_SEND).apply {
+                            type = "text/plain"
+                            putExtra(Intent.EXTRA_STREAM, uri)
+                            putExtra(Intent.EXTRA_SUBJECT, "Journal LiveCap")
+                            putExtra(Intent.EXTRA_TEXT, "Journal de diagnostic LiveCap")
+                            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                        }
+                        context.startActivity(Intent.createChooser(send, "Partager le journal LiveCap"))
+                    } catch (e: Exception) {
+                        LiveCapBus.log("Partage du journal impossible : ${e.message}", context)
+                    }
+                }
+            }) { Text("Partager") }
             OutlinedButton(onClick = {
                 LiveCapBus.update { it.copy(logLines = emptyList()) }
                 try {

@@ -43,32 +43,50 @@ object LiveCapBus {
     val state = MutableStateFlow(ServiceUiState())
 
     fun update(transform: (ServiceUiState) -> ServiceUiState) {
-        state.value = transform(state.value)
+        synchronized(this) {
+            state.value = transform(state.value)
+        }
+    }
+
+    private fun stamp(): String =
+        "[${SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.getDefault()).format(Date())}]"
+
+    /** Recharge le journal persistant (filesDir/livecap.log) au demarrage. */
+    fun loadFromDisk(context: Context) {
+        try {
+            val logFile = File(context.filesDir, "livecap.log")
+            if (!logFile.exists()) return
+            val lines = logFile.readLines().filter { it.isNotBlank() }.takeLast(300)
+            if (lines.isNotEmpty()) {
+                update { it.copy(logLines = lines) }
+            }
+        } catch (_: Exception) {
+        }
     }
 
     fun log(msg: String, context: Context? = null) {
-        val stamp = SimpleDateFormat("[HH:mm:ss]", Locale.getDefault()).format(Date())
-        val line = "$stamp $msg"
-        update { it.copy(logLines = (it.logLines + line).takeLast(200)) }
-        try {
-            val ctx = context ?: Store.appContext ?: return
-            synchronized(this) {
-                val logFile = File(ctx.filesDir, "livecap.log")
-                // Rotation simple : au-dela de ~300 Ko on ne garde que la
-                // moitie recente (coupee sur un debut de ligne).
-                if (logFile.exists() && logFile.length() > 300_000L) {
-                    val data = logFile.readBytes()
-                    val cut = (data.size - 150_000).coerceAtLeast(0)
-                    var start = cut
-                    while (start < data.size && data[start] != '\n'.code.toByte()) start++
-                    if (start < data.size) start++
-                    logFile.writeBytes(data.copyOfRange(start, data.size))
+        val clean = msg.replace("\r", " ").replace("\n", " ").trim()
+        val line = "${stamp()} $clean"
+        val ctx = context ?: Store.appContext
+        synchronized(this) {
+            state.value = state.value.copy(logLines = (state.value.logLines + line).takeLast(300))
+            if (ctx != null) {
+                try {
+                    val logFile = File(ctx.filesDir, "livecap.log")
+                    // Rotation simple : au-dela de ~300 Ko on ne garde que la
+                    // moitie recente (coupee sur un debut de ligne).
+                    if (logFile.exists() && logFile.length() > 300_000L) {
+                        val data = logFile.readBytes()
+                        val cut = (data.size - 150_000).coerceAtLeast(0)
+                        var start = cut
+                        while (start < data.size && data[start] != '\n'.code.toByte()) start++
+                        if (start < data.size) start++
+                        logFile.writeBytes(data.copyOfRange(start, data.size))
+                    }
+                    logFile.appendText("$line\n")
+                } catch (_: Exception) {
                 }
-                logFile.appendText(
-                    "[${SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.getDefault()).format(Date())}] $msg\n"
-                )
             }
-        } catch (_: Exception) {
         }
     }
 }

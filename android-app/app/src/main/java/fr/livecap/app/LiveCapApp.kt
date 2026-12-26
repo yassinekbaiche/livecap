@@ -8,6 +8,7 @@ class LiveCapApp : Application() {
     override fun onCreate() {
         super.onCreate()
         Store.init(this)
+        LiveCapBus.loadFromDisk(this)
         if (!Python.isStarted()) {
             Python.start(AndroidPlatform(this))
         }

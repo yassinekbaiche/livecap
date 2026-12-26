@@ -2,6 +2,7 @@ package fr.livecap.app
 
 import android.content.ContentValues
 import android.content.Context
+import android.media.MediaMetadataRetriever
 import android.provider.MediaStore
 import java.io.File
 import java.util.concurrent.atomic.AtomicBoolean
@@ -20,6 +21,26 @@ object Recovery {
 
     private fun isFragOrMeta(name: String): Boolean =
         name.endsWith(".ytdl") || name.contains("-Frag")
+
+    /** Duree reelle du media finalise (secondes), null si illisible. */
+    fun mediaDurationSec(file: File): Long? {
+        val retriever = MediaMetadataRetriever()
+        return try {
+            retriever.setDataSource(file.absolutePath)
+            val ms = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
+                ?.toLongOrNull()
+            if (ms != null && ms > 0) ms / 1000 else null
+        } catch (_: Exception) {
+            null
+        } finally {
+            try {
+                retriever.release()
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    private fun sizeLabel(bytes: Long): String = "%.1f Mo".format(bytes / 1e6)
 
     private fun videoIdOf(stem: String): String? =
         idRegex.find(stem)?.groupValues?.get(1)
@@ -119,6 +140,7 @@ object Recovery {
         val f = finalFile ?: return false
         if (!f.exists() || f.length() == 0L) return false
 
+        val realDuration = durationSec ?: mediaDurationSec(f)
         val uri = copyToDownloads(context, f, kind)
         Store.appendHistory(
             context,
@@ -126,7 +148,7 @@ object Recovery {
                 filename = f.name,
                 kind = kind,
                 size = f.length(),
-                durationSec = durationSec,
+                durationSec = realDuration,
                 finishedAt = System.currentTimeMillis(),
                 downloadsUri = uri,
                 title = title
@@ -134,7 +156,12 @@ object Recovery {
         )
         val vid = videoIdOf(stem)
         if (vid != null) Store.markDone(vid)
-        LiveCapBus.log("$logPrefix : ${f.name}", context)
+        LiveCapBus.log(
+            "$logPrefix : ${f.name} (${sizeLabel(f.length())}, durée " +
+                "${realDuration?.let { fmtDuration(it) } ?: "?"}, " +
+                "copie=${if (uri != null) "Téléchargements/LiveCap" else "dossier app"})",
+            context
+        )
 
         // Nettoyage des fragments/pistes temporaires une fois le fichier livre.
         for (tmp in files) {

@@ -334,7 +334,16 @@ class LiveService : LifecycleService() {
                 "${req.channelLabel} : téléchargement lancé"
             )
         }
-        LiveCapBus.log("Live détecté : ${req.channelLabel} -> téléchargement lancé", this)
+        val quality = if (Store.format == "video") {
+            "vidéo ≤ ${Store.height}p"
+        } else {
+            "audio ${if (Store.audioBitrate > 0) "≤ ${Store.audioBitrate} kbps" else "auto"}"
+        }
+        LiveCapBus.log(
+            "Live détecté : ${req.channelLabel} -> téléchargement lancé " +
+                "(${Store.format}, $quality, reprise auto=${if (!req.manual || req.releaseTs > 0) "oui" else "non"})",
+            this
+        )
 
         val dir = Store.downloadDir(this)
         val startDt = if (req.releaseTs > 0) Date(req.releaseTs * 1000) else Date()
@@ -345,40 +354,60 @@ class LiveService : LifecycleService() {
         LiveCapBus.update { it.copy(currentFile = "$stem…", downloadedBytes = 0, totalBytes = 0, percent = 0.0, speed = 0.0) }
 
         var lastNotif = 0L
-        val reporter = ProgressReporter { pct, down, total, speed ->
-            val elapsed = if (req.releaseTs > 0) (System.currentTimeMillis() / 1000 - req.releaseTs) else 0
-            val downloadedDur = when {
-                req.releaseTs > 0 && pct > 0 -> (elapsed * pct / 100).toLong()
-                req.videoId.isNotBlank() -> down * 8 / 140000
-                else -> 0
-            }
-            LiveCapBus.update {
-                it.copy(
-                    downloading = true, percent = pct, downloadedBytes = down,
-                    totalBytes = total, speed = speed,
-                    downloadedDurSec = downloadedDur, liveElapsedSec = elapsed,
-                    currentFile = stem
-                )
-            }
-            val now = System.currentTimeMillis()
-            if (now - lastNotif > 2000) {
-                lastNotif = now
-                lastNotifUpdate.set(true)
-                updateForeground(
-                    buildNotification(
-                        "Téléchargement : ${req.channelLabel}",
-                        "${"%.1f".format(down / 1e6)} Mo · ${pct.toInt()} %",
-                        percent = pct.toInt()
+        val reporter = ProgressReporter(
+            { pct, down, total, speed ->
+                val elapsed = if (req.releaseTs > 0) (System.currentTimeMillis() / 1000 - req.releaseTs) else 0
+                val downloadedDur = when {
+                    req.releaseTs > 0 && pct > 0 -> (elapsed * pct / 100).toLong()
+                    req.videoId.isNotBlank() -> down * 8 / 140000
+                    else -> 0
+                }
+                LiveCapBus.update {
+                    it.copy(
+                        downloading = true, percent = pct, downloadedBytes = down,
+                        totalBytes = total, speed = speed,
+                        downloadedDurSec = downloadedDur, liveElapsedSec = elapsed,
+                        currentFile = stem
                     )
-                )
+                }
+                val now = System.currentTimeMillis()
+                if (now - lastNotif > 2000) {
+                    lastNotif = now
+                    lastNotifUpdate.set(true)
+                    updateForeground(
+                        buildNotification(
+                            "Téléchargement : ${req.channelLabel}",
+                            "${"%.1f".format(down / 1e6)} Mo · ${pct.toInt()} %",
+                            percent = pct.toInt()
+                        )
+                    )
+                }
+            },
+            { msg ->
+                val detailed = if (msg.contains("reprise", true) || msg.contains("Erreur", true) ||
+                    msg.contains("impossible", true) || msg.contains("interrompu", true)
+                ) {
+                    "$msg [réseau: ${networkSummary()}]"
+                } else {
+                    msg
+                }
+                LiveCapBus.log(detailed, this)
             }
+        )
+
+        val liveExpected = !req.manual || req.releaseTs > 0
+        val rawResult = try {
+            YtBridge.download(
+                req.url, outTmpl, Store.height, Store.format, control, reporter,
+                jsRuntimePath(), Store.audioBitrate, liveExpected
+            )
+        } catch (e: Exception) {
+            DownloadResult(status = "error", error = e.message ?: "erreur inconnue", stopReason = "exception")
         }
 
-        val rawResult = try {
-            YtBridge.download(req.url, outTmpl, Store.height, Store.format, control, reporter, jsRuntimePath(), Store.audioBitrate)
-        } catch (e: Exception) {
-            DownloadResult(status = "error", error = e.message ?: "erreur inconnue")
-        }
+        // Diagnostic detaille : arret, nombre de tentatives, fragments,
+        // tailles des pistes et dernieres lignes du journal yt-dlp.
+        logDownloadDiagnostics(rawResult)
 
         // Mode video : les pistes separees sont fusionnees ici en MP4
         // (MediaMuxer), faute de formats muxes chez YouTube (SABR).
@@ -391,21 +420,29 @@ class LiveService : LifecycleService() {
             if (vFile.exists() && aFile.exists() && remuxMp4(vFile, aFile, outFile)) {
                 LiveCapBus.log(
                     if (rawResult.status == "stopped_remux") {
-                        "Enregistrement arrêté : pistes fusionnées en MP4"
+                        "Enregistrement arrêté : pistes fusionnées en MP4 " +
+                            "(${formatSize(vFile.length())} vidéo + ${formatSize(aFile.length())} audio -> ${formatSize(outFile.length())})"
                     } else {
-                        "Pistes vidéo et audio fusionnées en MP4"
+                        "Pistes vidéo et audio fusionnées en MP4 " +
+                            "(${formatSize(vFile.length())} + ${formatSize(aFile.length())} -> ${formatSize(outFile.length())})"
                     },
                     this
                 )
-                DownloadResult(
+                rawResult.copy(
                     status = "done",
                     filename = outFile.absolutePath,
-                    durationSec = rawResult.durationSec,
-                    title = rawResult.title
+                    error = ""
                 )
             } else {
-                DownloadResult(
+                LiveCapBus.log(
+                    "Fusion MP4 impossible : vidéo=${fileSummary(rawResult.videoFilename)}, " +
+                        "audio=${fileSummary(rawResult.audioFilename)}",
+                    this
+                )
+                rawResult.copy(
                     status = "error",
+                    stopReason = "remux_failed",
+                    filename = "",
                     error = "Fusion MP4 impossible (pistes séparées conservées dans le dossier de l'app)"
                 )
             }
@@ -418,13 +455,14 @@ class LiveService : LifecycleService() {
                 val finalFile = locateFinal(dir, stem, result.filename)
                 if (finalFile != null) {
                     val uri = copyToDownloads(finalFile, Store.format)
+                    val realDuration = result.durationSec ?: Recovery.mediaDurationSec(finalFile)
                     Store.appendHistory(
                         this,
                         HistoryRecord(
                             filename = finalFile.name,
                             kind = Store.format,
                             size = finalFile.length(),
-                            durationSec = result.durationSec,
+                            durationSec = realDuration,
                             finishedAt = System.currentTimeMillis(),
                             downloadsUri = uri,
                             title = result.title.ifBlank { req.title }
@@ -432,7 +470,14 @@ class LiveService : LifecycleService() {
                     )
                     Store.markDone(req.videoId)
                     if (Store.cleanup) cleanupTemps(dir, req.videoId, finalFile)
-                    LiveCapBus.log("Téléchargement terminé : ${finalFile.name}", this)
+                    LiveCapBus.log(
+                        "Téléchargement terminé : ${finalFile.name} " +
+                            "(${formatSize(finalFile.length())}, durée " +
+                            "${realDuration?.let { fmtDuration(it) } ?: "?"}, " +
+                            "raison=${result.stopReason.ifBlank { "fin" }}, " +
+                            "copie=${if (uri != null) "Téléchargements/LiveCap" else "dossier app"})",
+                        this
+                    )
                     notifyEvent(req.videoId.hashCode() + 1, "Téléchargement prêt", finalFile.name)
                 } else {
                     LiveCapBus.log("Fichier introuvable après téléchargement (${result.filename})", this)
@@ -442,12 +487,17 @@ class LiveService : LifecycleService() {
                 pausedVideoId = req.videoId
                 pausedRequest = req
                 LiveCapBus.update { it.copy(downloading = false, paused = true) }
-                LiveCapBus.log("Téléchargement mis en pause : ${req.videoId} (reprise possible)", this)
+                LiveCapBus.log(
+                    "Téléchargement mis en pause : ${req.videoId} (reprise possible ; " +
+                        "partiel=${fileSummary(result.audioFilename.ifBlank { result.filename })})",
+                    this
+                )
                 updateForeground(buildNotification("En pause", req.channelLabel))
             }
             "stopped" -> {
                 // Arret manuel : on finalise le fichier partiel (live
                 // enregistre) et on le livre dans Telechargements.
+                LiveCapBus.log("Arrêt manuel demandé pour ${req.videoId} : finalisation du partiel", this)
                 if (!Recovery.finalizeStem(
                         this, dir, stem, req.title.ifBlank { null }, null, "Enregistrement arrêté"
                     )
@@ -462,7 +512,7 @@ class LiveService : LifecycleService() {
                 // au prochain cycle de surveillance.
                 val salvaged = Recovery.finalizeStem(
                     this, dir, stem, req.title.ifBlank { null }, result.durationSec,
-                    "Enregistrement interrompu"
+                    "Enregistrement interrompu (${result.stopReason.ifBlank { "erreur" }})"
                 )
                 if (salvaged) {
                     notifyEvent(req.videoId.hashCode() + 1, "Téléchargement prêt", "$stem (enregistrement interrompu)")
@@ -473,7 +523,12 @@ class LiveService : LifecycleService() {
                         // ecraser et on les garde dans le dossier de l'app.
                         Store.markDone(req.videoId)
                     }
-                    LiveCapBus.log("Échec téléchargement ${req.videoId} : ${result.error.take(200)}", this)
+                    LiveCapBus.log(
+                        "Échec téléchargement ${req.videoId} " +
+                            "(raison=${result.stopReason.ifBlank { "erreur" }}, " +
+                            "tentatives=${result.attempts}) : ${result.error.take(200)}",
+                        this
+                    )
                     notifyEvent(req.videoId.hashCode() + 2, "Échec du téléchargement", result.error.take(120))
                 }
             }
@@ -494,6 +549,60 @@ class LiveService : LifecycleService() {
         }
         releaseLocks()
         synchronized(activeIds) { activeIds.remove(req.videoId) }
+    }
+
+    private fun formatSize(bytes: Long): String =
+        if (bytes >= 1_000_000_000L) "%.2f Go".format(Locale.US, bytes / 1e9)
+        else "%.1f Mo".format(Locale.US, bytes / 1e6)
+
+    private fun fileSummary(path: String): String {
+        if (path.isBlank()) return "absent"
+        val f = File(path)
+        return if (f.exists()) "${f.name} (${formatSize(f.length())})" else "${f.name} (introuvable)"
+    }
+
+    private fun networkSummary(): String {
+        return try {
+            val cm = getSystemService(CONNECTIVITY_SERVICE) as ConnectivityManager
+            val network = cm.activeNetwork ?: return "aucun réseau actif"
+            val caps = cm.getNetworkCapabilities(network) ?: return "réseau inconnu"
+            val transport = when {
+                caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> "Wi-Fi"
+                caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> "mobile"
+                caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) -> "Ethernet"
+                else -> "autre"
+            }
+            "$transport (internet=${caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)}, " +
+                "validé=${caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)})"
+        } catch (e: Exception) {
+            "inconnu (${e.message})"
+        }
+    }
+
+    private fun logDownloadDiagnostics(r: DownloadResult) {
+        val errTxt = if (r.error.isNotBlank()) " · erreur=${r.error.take(200)}" else ""
+        LiveCapBus.log(
+            "Bilan téléchargement : statut=${r.status}, raison=${r.stopReason.ifBlank { "?" }}, " +
+                "tentatives=${r.attempts}, fragments vidéo=${r.videoFragments}, " +
+                "fragments audio=${r.audioFragments}, réseau=${networkSummary()}$errTxt",
+            this
+        )
+        if (r.videoFilename.isNotBlank()) {
+            LiveCapBus.log("Piste vidéo : ${fileSummary(r.videoFilename)}", this)
+        }
+        if (r.audioFilename.isNotBlank()) {
+            LiveCapBus.log("Piste audio : ${fileSummary(r.audioFilename)}", this)
+        } else if (r.filename.isNotBlank() && r.videoFilename.isBlank()) {
+            LiveCapBus.log("Fichier audio : ${fileSummary(r.filename)}", this)
+        }
+        val tail = r.logTail.lines()
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .takeLast(25)
+        if (tail.isNotEmpty()) {
+            LiveCapBus.log("Journal yt-dlp (${tail.size} dernière(s) ligne(s)) :", this)
+            tail.forEach { LiveCapBus.log("  $it", this) }
+        }
     }
 
     private fun locateFinal(dir: File, stem: String, reported: String): File? {
