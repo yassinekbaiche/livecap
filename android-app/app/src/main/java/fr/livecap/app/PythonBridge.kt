@@ -8,7 +8,8 @@ data class LiveInfo(
     val id: String = "",
     val channel: String = "",
     val releaseTs: Long = 0,
-    val title: String = ""
+    val title: String = "",
+    val error: String = ""
 )
 
 data class DownloadResult(
@@ -64,7 +65,8 @@ object YtBridge {
                 id = o.optString("id"),
                 channel = o.optString("channel"),
                 releaseTs = o.optLong("release_ts"),
-                title = o.optString("title")
+                title = o.optString("title"),
+                error = o.optString("error")
             )
         }
     }

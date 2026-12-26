@@ -178,6 +178,22 @@ object Store {
         if (s.add(id)) prefs.edit().putStringSet("done_ids", s).apply()
     }
 
+    fun unmarkDone(id: String) {
+        val s = doneIds()
+        if (s.remove(id)) prefs.edit().putStringSet("done_ids", s).apply()
+    }
+
+    /**
+     * Un enregistrement interrompu a pu etre finalise en "sauvetage" par
+     * Recovery (titre vide) alors que le live etait encore en cours. Dans ce
+     * cas l'id ne doit pas rester dans done_ids : le live doit pouvoir etre
+     * detecte/relance au cycle suivant.
+     */
+    fun wasInterruptedRecovery(context: Context, videoId: String): Boolean =
+        loadHistory(context).any {
+            it.filename.contains("_live_$videoId") && it.title.isNullOrBlank()
+        }
+
     // ------------------------------------------------------------ historique
     private fun historyFile(context: Context): File = File(context.filesDir, "history.json")
 

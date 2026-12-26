@@ -45,6 +45,9 @@ Page de présentation : https://yassinekbaiche.github.io/livecap/
   fragment sans repartir de zéro), journal persistant avec bouton
   **Partager** (raisons d'arrêt, tailles/durées, tentatives et erreurs
   yt-dlp) pour diagnostiquer un prochain live
+- **Android** : après un arrêt/redémarrage de l'app, un live encore en cours
+  est repris depuis le fichier partiel au lieu d'être marqué comme terminé
+  et ignoré
 
 ## Prérequis
 
@@ -102,7 +105,7 @@ SHA-256 vérifiée) est téléchargé automatiquement s'il est absent.
 1. Installer `LiveCap.apk` (autoriser l'installation depuis le navigateur/fichiers si demandé).
    Une seule désinstallation est nécessaire si une ancienne version signée
    avec la clé debug (≤ 1.0.10) est installée : depuis la 1.0.11 l'APK utilise
-   une clé release dédiée, et les mises à jour suivantes (1.0.14…) s'installent
+   une clé release dédiée, et les mises à jour suivantes (1.0.15…) s'installent
    directement par-dessus.
 2. Dans l'onglet **Réglages**, ajouter vos chaînes (`@pseudo`, ID `UC…` ou URL)
 3. Cliquer **REC** (ou activer le démarrage automatique de la surveillance au lancement)

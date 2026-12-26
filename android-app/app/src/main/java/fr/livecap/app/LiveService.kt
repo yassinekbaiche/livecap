@@ -79,6 +79,7 @@ class LiveService : LifecycleService() {
     override fun onCreate() {
         super.onCreate()
         Store.init(this)
+        LiveCapBus.log("Service LiveCap créé", this)
         createChannels()
         if (!File(applicationInfo.nativeLibraryDir, "libqjs.so").exists()) {
             LiveCapBus.log(
@@ -142,6 +143,10 @@ class LiveService : LifecycleService() {
     override fun onTimeout(startId: Int, fgsType: Int) {
         super.onTimeout(startId, fgsType)
         // Android 15+ : quota dataSync atteint -> on reprogramme un redemarrage propre
+        LiveCapBus.log(
+            "Limite de temps du service en arrière-plan atteinte par Android (type=$fgsType) : relance différée",
+            this
+        )
         try {
             val work = OneTimeWorkRequestBuilder<LiveCheckWorker>()
                 .setInitialDelay(30, TimeUnit.SECONDS)
@@ -152,7 +157,16 @@ class LiveService : LifecycleService() {
         stopSelf()
     }
 
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        LiveCapBus.log("App retirée des applications récentes (service maintenu)", this)
+        super.onTaskRemoved(rootIntent)
+    }
+
     override fun onDestroy() {
+        LiveCapBus.log(
+            "Service LiveCap arrêté (téléchargement=${downloading}, pause=${pausedVideoId != null})",
+            this
+        )
         running = false
         control.stopRequested = true
         releaseLocks()
@@ -221,7 +235,17 @@ class LiveService : LifecycleService() {
                 }
                 continue
             }
-            if (info.id in Store.doneIds()) continue
+            if (info.id in Store.doneIds()) {
+                if (Store.wasInterruptedRecovery(this, info.id)) {
+                    Store.unmarkDone(info.id)
+                    LiveCapBus.log(
+                        "Live ${info.id} toujours en cours après récupération d'un partiel : enregistrement relancé",
+                        this
+                    )
+                } else {
+                    continue
+                }
+            }
             val alreadyActive = synchronized(activeIds) { activeIds.contains(info.id) }
             if (alreadyActive) continue
             if (pausedVideoId == info.id) continue
@@ -354,6 +378,7 @@ class LiveService : LifecycleService() {
         LiveCapBus.update { it.copy(currentFile = "$stem…", downloadedBytes = 0, totalBytes = 0, percent = 0.0, speed = 0.0) }
 
         var lastNotif = 0L
+        var lastHeartbeat = System.currentTimeMillis()
         val reporter = ProgressReporter(
             { pct, down, total, speed ->
                 val elapsed = if (req.releaseTs > 0) (System.currentTimeMillis() / 1000 - req.releaseTs) else 0
@@ -371,6 +396,14 @@ class LiveService : LifecycleService() {
                     )
                 }
                 val now = System.currentTimeMillis()
+                if (now - lastHeartbeat > 300_000L) {
+                    lastHeartbeat = now
+                    LiveCapBus.log(
+                        "En cours : ${"%.1f".format(down / 1e6)} Mo téléchargés (${pct.toInt()} %), " +
+                            "réseau=${networkSummary()}",
+                        this
+                    )
+                }
                 if (now - lastNotif > 2000) {
                     lastNotif = now
                     lastNotifUpdate.set(true)

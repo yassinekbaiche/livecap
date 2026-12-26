@@ -45,6 +45,10 @@ object Recovery {
     private fun videoIdOf(stem: String): String? =
         idRegex.find(stem)?.groupValues?.get(1)
 
+    private fun jsRuntimePath(context: Context): String =
+        File(context.applicationInfo.nativeLibraryDir, "libqjs.so")
+            .takeIf { it.exists() }?.absolutePath.orEmpty()
+
     private fun stemOf(name: String): String {
         val n = name.removeSuffix(".part")
         val m = trackRegex.find(n)
@@ -79,12 +83,49 @@ object Recovery {
                 if (!isTrack && !isPartial) continue
                 stems.add(stemOf(f.name))
             }
+            val checkBusy = state.downloading || state.paused
             for (stem in stems) {
                 if (stem.isBlank() || stem == activeStem) continue
                 val vid = videoIdOf(stem)
                 if (vid != null && done.contains(vid)) continue
                 if (historyNames.any { it == stem || it.startsWith("$stem.") }) continue
-                finalizeStem(context, dir, stem, null, null, "Enregistrement interrompu")
+
+                var endedConfirmed = false
+                if (vid != null && !checkBusy) {
+                    val live = try {
+                        YtBridge.checkLive(
+                            "https://www.youtube.com/watch?v=$vid",
+                            jsRuntimePath(context)
+                        )
+                    } catch (e: Exception) {
+                        LiveInfo(error = e.message ?: "exception")
+                    }
+                    if (live.isLive && (live.id.isBlank() || live.id == vid)) {
+                        // Le live tourne toujours : on garde .part + .ytdl
+                        // pour que yt-dlp reprenne au dernier fragment au
+                        // prochain cycle au lieu de finaliser/marquer termine.
+                        val partial = files.filter { it.name.startsWith("$stem") && !isFragOrMeta(it.name) }
+                            .maxByOrNull { it.length() }
+                        LiveCapBus.log(
+                            "Live toujours en cours après arrêt de l'app : reprise du partiel conservé " +
+                                "(${partial?.let { sizeLabel(it.length()) } ?: "?"})",
+                            context
+                        )
+                        continue
+                    }
+                    endedConfirmed = live.error.isBlank() && !live.isLive && live.id.isNotBlank()
+                    if (!endedConfirmed) {
+                        LiveCapBus.log(
+                            "Fin du live non confirmée (${live.error.ifBlank { "réponse incomplète" }}) : " +
+                                "partiel récupéré sans marquer le live comme terminé",
+                            context
+                        )
+                    }
+                }
+                finalizeStem(
+                    context, dir, stem, null, null,
+                    "Enregistrement interrompu", markDone = endedConfirmed
+                )
             }
         } catch (e: Exception) {
             LiveCapBus.log("Récupération des enregistrements impossible : ${e.message}", context)
@@ -105,7 +146,8 @@ object Recovery {
         stem: String,
         title: String?,
         durationSec: Long?,
-        logPrefix: String = "Enregistrement finalisé"
+        logPrefix: String = "Enregistrement finalisé",
+        markDone: Boolean = true
     ): Boolean {
         val files = dir.listFiles()?.filter { it.isFile } ?: return false
         val clean = files.filter { !isFragOrMeta(it.name) && it.length() > 0 }
@@ -155,7 +197,7 @@ object Recovery {
             )
         )
         val vid = videoIdOf(stem)
-        if (vid != null) Store.markDone(vid)
+        if (vid != null && markDone) Store.markDone(vid)
         LiveCapBus.log(
             "$logPrefix : ${f.name} (${sizeLabel(f.length())}, durée " +
                 "${realDuration?.let { fmtDuration(it) } ?: "?"}, " +
