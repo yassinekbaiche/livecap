@@ -17,7 +17,7 @@ un service au premier plan avec wake-lock continue le téléchargement
 
 | Plateforme | Fichier | Lien |
 |---|---|---|
-| **Android** | `LiveCap.apk` | [Télécharger l'APK](https://github.com/yassinekbaiche/livecap/releases/download/v1.0.0/LiveCap.apk) |
+| **Android** | `LiveCap.apk` | [Télécharger l'APK](https://github.com/yassinekbaiche/livecap/releases/download/v1.0.17/LiveCap.apk) |
 | **Linux (PC)** | `LiveCap.AppImage` | [Télécharger l'AppImage](https://github.com/yassinekbaiche/livecap/releases/download/v1.0.0/LiveCap.AppImage) |
 
 Page de présentation : https://yassinekbaiche.github.io/livecap/
