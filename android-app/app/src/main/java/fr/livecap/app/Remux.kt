@@ -79,7 +79,7 @@ fun remuxMp4(videoFile: File, audioFile: File, output: File): Boolean {
             val cap = if (format.containsKey(MediaFormat.KEY_MAX_INPUT_SIZE)) {
                 format.getInteger(MediaFormat.KEY_MAX_INPUT_SIZE)
             } else {
-                1024 * 1024
+                8 * 1024 * 1024
             }
             return ByteBuffer.allocate(cap.coerceAtLeast(64 * 1024))
         }

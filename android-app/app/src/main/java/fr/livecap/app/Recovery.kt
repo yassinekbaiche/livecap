@@ -5,7 +5,7 @@ import android.content.Context
 import android.media.MediaMetadataRetriever
 import android.provider.MediaStore
 import java.io.File
-import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.ConcurrentHashMap
 
 /**
  * Recuperation des enregistrements interrompus (crash, app tuee par Android,
@@ -15,7 +15,22 @@ import java.util.concurrent.atomic.AtomicBoolean
  * un telechargement du meme live.
  */
 object Recovery {
-    private val busy = AtomicBoolean(false)
+    /** Vidéos en cours d'enregistrement ou en pause : jamais à « récupérer ». */
+    private val active: MutableSet<String> = ConcurrentHashMap.newKeySet()
+
+    /** Attend la fin d'une récupération en cours avant de réserver la vidéo. */
+    @Synchronized
+    fun claim(videoId: String) {
+        active.add(videoId)
+    }
+
+    fun release(videoId: String) {
+        active.remove(videoId)
+    }
+
+    fun isPartialName(name: String): Boolean =
+        name.endsWith(".part") || trackRegex.matches(name)
+
     private val trackRegex = Regex("^(.*)_(video|audio)\\.[^.]+$")
     private val idRegex = Regex("_live_([A-Za-z0-9_-]{11})$")
 
@@ -49,7 +64,7 @@ object Recovery {
         File(context.applicationInfo.nativeLibraryDir, "libqjs.so")
             .takeIf { it.exists() }?.absolutePath.orEmpty()
 
-    private fun stemOf(name: String): String {
+    fun stemOf(name: String): String {
         val n = name.removeSuffix(".part")
         val m = trackRegex.find(n)
         if (m != null) return m.groupValues[1]
@@ -66,15 +81,13 @@ object Recovery {
         } ?: false
 
     /** Scanne le dossier temporaire et finalit tout enregistrement orphelin. */
+    @Synchronized
     fun recoverOrphans(context: Context) {
-        if (!busy.compareAndSet(false, true)) return
         try {
             val dir = Store.downloadDir(context)
             val files = dir.listFiles()?.filter { it.isFile } ?: return
             val historyNames = Store.loadHistory(context).map { it.filename }.toSet()
             val done = Store.doneIds()
-            val state = LiveCapBus.state.value
-            val activeStem = if (state.downloading || state.paused) state.currentFile else ""
             val stems = LinkedHashSet<String>()
             for (f in files) {
                 if (isFragOrMeta(f.name) || f.length() == 0L) continue
@@ -83,15 +96,15 @@ object Recovery {
                 if (!isTrack && !isPartial) continue
                 stems.add(stemOf(f.name))
             }
-            val checkBusy = state.downloading || state.paused
             for (stem in stems) {
-                if (stem.isBlank() || stem == activeStem) continue
+                if (stem.isBlank()) continue
                 val vid = videoIdOf(stem)
+                if (vid != null && vid in active) continue
                 if (vid != null && done.contains(vid)) continue
                 if (historyNames.any { it == stem || it.startsWith("$stem.") }) continue
 
                 var endedConfirmed = false
-                if (vid != null && !checkBusy) {
+                if (vid != null) {
                     val live = try {
                         YtBridge.checkLive(
                             "https://www.youtube.com/watch?v=$vid",
@@ -129,8 +142,6 @@ object Recovery {
             }
         } catch (e: Exception) {
             LiveCapBus.log("Récupération des enregistrements impossible : ${e.message}", context)
-        } finally {
-            busy.set(false)
         }
     }
 
@@ -140,6 +151,7 @@ object Recovery {
      * Telechargements/LiveCap, l'ajoute a l'historique et nettoie les
      * fragments temporaires. Retourne false sans rien supprimer en cas d'echec.
      */
+    @Synchronized
     fun finalizeStem(
         context: Context,
         dir: File,

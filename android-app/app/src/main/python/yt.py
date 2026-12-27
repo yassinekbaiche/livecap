@@ -644,6 +644,12 @@ def _run_audio(url, outtmpl, bitrate, js_runtime_path, reporter, control,
 
         if succeeded:
             action = guard.after_success()
+            restored = False
+            if action != "done":
+                restored = _restore_premature_finish(expected_final, state["audio_frag"], logger)
+                # Fin non vérifiable et reprise impossible : garder le fichier.
+                if not restored and action == "retry_unverified" and os.path.exists(expected_final):
+                    action = "done"
             if action == "done":
                 final = expected_final if os.path.exists(expected_final) else _existing(expected_final)
                 if not final or not os.path.exists(final):
@@ -661,7 +667,6 @@ def _run_audio(url, outtmpl, bitrate, js_runtime_path, reporter, control,
                 ))
             # Fin prematuree ou non verifiable alors que le live continue :
             # on remet .part + .ytdl puis on reprend au fragment suivant.
-            restored = _restore_premature_finish(expected_final, state["audio_frag"], logger)
             if not restored:
                 _discard_completed_for_clean_restart(expected_final, logger)
             else:
@@ -838,13 +843,17 @@ def _run_video(url, outtmpl, height, bitrate, js_runtime_path, reporter, control
 
                 if succeeded:
                     action = guard.after_success()
+                    restored = False
+                    if action != "done":
+                        restored = _restore_premature_finish(
+                            expected_final, state[part + "_frag"], logger
+                        )
+                        if not restored and action == "retry_unverified" and os.path.exists(expected_final):
+                            action = "done"
                     if action == "done":
                         path = expected_final if os.path.exists(expected_final) else _find_track(base, part)
                         files[part] = path
                         return
-                    restored = _restore_premature_finish(
-                        expected_final, state[part + "_frag"], logger
-                    )
                     if not restored:
                         _discard_completed_for_clean_restart(expected_final, logger)
                     else:

@@ -63,6 +63,7 @@ import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.MutableState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -115,11 +116,27 @@ private val Teal = Color(0xFF1FB6B2)
 private val Green = Color(0xFF1E9E57)
 
 class MainActivity : ComponentActivity() {
+    /** Lien reçu par « Partager → LiveCap » : pré-remplit le champ, sans lancer. */
+    private val sharedUrl = mutableStateOf("")
+
+    private fun readSharedUrl(intent: Intent?) {
+        if (intent?.action != Intent.ACTION_SEND) return
+        val text = intent.getStringExtra(Intent.EXTRA_TEXT).orEmpty()
+        Regex("https?://(www\\.|m\\.)?(youtube\\.com|youtu\\.be)/\\S+").find(text)
+            ?.let { sharedUrl.value = it.value }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        readSharedUrl(intent)
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         Store.init(this)
-        if (Store.autoWatch && Store.loadChannels().isNotEmpty()) {
+        if (savedInstanceState == null) readSharedUrl(intent)
+        if (savedInstanceState == null && Store.autoWatch && Store.loadChannels().isNotEmpty()) {
             try {
                 ContextCompat.startForegroundService(this, LiveService.startIntent(this))
             } catch (e: Exception) {
@@ -140,7 +157,7 @@ class MainActivity : ComponentActivity() {
         ) {
             requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 42)
         }
-        setContent { LiveCapRoot() }
+        setContent { LiveCapRoot(sharedUrl) }
     }
 }
 
@@ -229,7 +246,7 @@ private fun rememberChannelAvatar(channelId: String?): Bitmap? {
 }
 
 @Composable
-private fun LiveCapRoot() {
+private fun LiveCapRoot(sharedUrl: MutableState<String>) {
     val context = LocalContext.current
     val prefs = remember { context.getSharedPreferences("livecap", Context.MODE_PRIVATE) }
     var dark by remember { mutableStateOf(prefs.getBoolean("theme_dark", true)) }
@@ -250,6 +267,7 @@ private fun LiveCapRoot() {
                 })
                 Spacer(Modifier.height(8.dp))
                 var tab by remember { mutableIntStateOf(0) }
+                LaunchedEffect(sharedUrl.value) { if (sharedUrl.value.isNotBlank()) tab = 0 }
                 val labels = listOf("Surveillance", "Téléchargements", "Réglages", "Journal")
                 ScrollableTabRow(selectedTabIndex = tab, edgePadding = 8.dp) {
                     labels.forEachIndexed { i, text ->
@@ -262,7 +280,7 @@ private fun LiveCapRoot() {
                 }
                 Spacer(Modifier.height(10.dp))
                 when (tab) {
-                    0 -> SurveillanceTab(onOpenSettings = { tab = 2 })
+                    0 -> SurveillanceTab(sharedUrl, onOpenSettings = { tab = 2 })
                     1 -> DownloadsTab()
                     2 -> SettingsTab()
                     else -> JournalTab()
@@ -315,12 +333,11 @@ private fun CardBox(content: @Composable () -> Unit) {
 }
 
 @Composable
-private fun SurveillanceTab(onOpenSettings: () -> Unit = {}) {
+private fun SurveillanceTab(sharedUrl: MutableState<String>, onOpenSettings: () -> Unit) {
     val context = LocalContext.current
     val state by LiveCapBus.state.collectAsStateWithLifecycle()
     var showStopConfirm by remember { mutableStateOf(false) }
     var urlText by remember { mutableStateOf("") }
-    var manualActive by remember { mutableStateOf(false) }
     val notifLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) { }
@@ -333,8 +350,11 @@ private fun SurveillanceTab(onOpenSettings: () -> Unit = {}) {
         }
     }
 
-    LaunchedEffect(state.downloading) {
-        if (!state.downloading) manualActive = false
+    LaunchedEffect(sharedUrl.value) {
+        if (sharedUrl.value.isNotBlank()) {
+            urlText = sharedUrl.value
+            sharedUrl.value = ""
+        }
     }
 
     val channels = remember { Store.loadChannels() }
@@ -359,7 +379,7 @@ private fun SurveillanceTab(onOpenSettings: () -> Unit = {}) {
         CardBox {
             Row(verticalAlignment = Alignment.Top) {
                 Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                    val isStop = state.running
+                    val isStop = state.running || state.downloading || state.paused
                     Box(
                         modifier = Modifier.size(120.dp)
                             .clip(if (isStop) RoundedCornerShape(28.dp) else CircleShape)
@@ -377,7 +397,7 @@ private fun SurveillanceTab(onOpenSettings: () -> Unit = {}) {
                             }
                             .clickable {
                                 ensureNotifPermission()
-                                if (state.running) {
+                                if (isStop) {
                                     if (state.downloading) showStopConfirm = true
                                     else sendAction(context, LiveService.ACTION_STOP)
                                 } else {
@@ -388,14 +408,14 @@ private fun SurveillanceTab(onOpenSettings: () -> Unit = {}) {
                     ) {
                         Text(if (isStop) "STOP" else "REC", color = Color.White, fontSize = 24.sp, fontWeight = FontWeight.ExtraBold)
                     }
-                    if (state.downloading) {
+                    if (state.downloading || state.paused) {
                         Spacer(Modifier.height(8.dp))
                         OutlinedButton(
                             onClick = {
-                                sendAction(context, if (state.paused) LiveService.ACTION_RESUME else LiveService.ACTION_PAUSE)
+                                sendAction(context, if (state.paused && !state.downloading) LiveService.ACTION_RESUME else LiveService.ACTION_PAUSE)
                             },
                             modifier = Modifier.width(120.dp)
-                        ) { Text(if (state.paused) "Reprendre" else "Pause") }
+                        ) { Text(if (state.paused && !state.downloading) "Reprendre" else "Pause") }
                     }
                 }
                 Spacer(Modifier.width(16.dp))
@@ -434,7 +454,7 @@ private fun SurveillanceTab(onOpenSettings: () -> Unit = {}) {
                     }
                     Text(
                         when {
-                            state.downloading && state.paused -> "Live en pause"
+                            state.paused && !state.downloading -> "Live en pause"
                             state.downloading -> "Live en téléchargement"
                             state.running -> "En surveillance"
                             else -> "Surveillance arrêtée"
@@ -566,13 +586,12 @@ private fun SurveillanceTab(onOpenSettings: () -> Unit = {}) {
                 Button(
                     onClick = {
                         ensureNotifPermission()
-                        manualActive = true
                         sendAction(context, LiveService.ACTION_MANUAL, urlText.trim())
                     },
                     enabled = urlText.isNotBlank() && !state.downloading
                 ) { Text("Télécharger") }
             }
-            if (manualActive && state.downloading) {
+            if (state.downloading) {
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     LinearProgressIndicator(
                         progress = { (state.percent / 100).toFloat().coerceIn(0f, 1f) },
@@ -684,7 +703,7 @@ private fun DownloadsTab() {
             }
         }
         Text(
-            if (history.isEmpty()) "" else "${history.size} fichier(s) terminé(s). Double-clic = lire.",
+            if (history.isEmpty()) "" else "${history.size} fichier(s) terminé(s).",
             fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant
         )
         OutlinedButton(
@@ -823,7 +842,8 @@ private fun playFile(context: Context, rec: HistoryRecord) {
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         }
         context.startActivity(intent)
-    } catch (_: Exception) {
+    } catch (e: Exception) {
+        LiveCapBus.log("Lecture impossible : ${e.message}", context)
     }
 }
 
@@ -876,7 +896,7 @@ private fun SettingsTab() {
                 Checkbox(checked = liveNotify, onCheckedChange = {
                     liveNotify = it; Store.liveNotify = it
                 })
-                Text("Notification quand la chaîne passe en live (pour cliquer REC)", fontSize = 13.sp)
+                Text("Notifications (live détecté, fichier prêt, échec)", fontSize = 13.sp)
             }
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Checkbox(checked = autoWatch, onCheckedChange = { checked ->

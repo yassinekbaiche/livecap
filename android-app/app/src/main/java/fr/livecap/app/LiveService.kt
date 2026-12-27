@@ -28,7 +28,6 @@ import java.util.Date
 import java.util.Locale
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
-import java.util.concurrent.atomic.AtomicBoolean
 
 data class DownloadRequest(
     val url: String,
@@ -36,7 +35,12 @@ data class DownloadRequest(
     val channelLabel: String,
     val releaseTs: Long,
     val title: String,
-    val manual: Boolean = false
+    val manual: Boolean = false,
+    // Figés à la création : changer les réglages pendant un live ne doit pas
+    // changer le format en cours de route (ni à la reprise).
+    val format: String = Store.format,
+    val height: Int = Store.height,
+    val bitrate: Int = Store.audioBitrate
 )
 
 class LiveService : LifecycleService() {
@@ -65,7 +69,13 @@ class LiveService : LifecycleService() {
     @Volatile private var running = false
     @Volatile private var downloading = false
     @Volatile private var pausedVideoId: String? = null
-    private var pausedRequest: DownloadRequest? = null
+    @Volatile private var pausedRequest: DownloadRequest? = null
+    @Volatile private var pausedStem: String? = null
+    @Volatile private var cancelRequested = false
+    @Volatile private var destroyed = false
+    // Incrémenté à chaque STOP : annule les demandes encore en attente.
+    @Volatile private var stopGeneration = 0
+    private val pollLock = Any()
     private val control = DownloadControl()
     private val activeIds = mutableSetOf<String>()
     private val downloadLock = Any()
@@ -73,7 +83,6 @@ class LiveService : LifecycleService() {
     private val manualExecutor = Executors.newSingleThreadExecutor()
     private var wakeLock: PowerManager.WakeLock? = null
     private var wifiLock: WifiManager.WifiLock? = null
-    private val lastNotifUpdate = AtomicBoolean(false)
 
     // ------------------------------------------------------------------ cycle de vie
     override fun onCreate() {
@@ -97,10 +106,20 @@ class LiveService : LifecycleService() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_STOP -> {
-                running = false
+                Store.userStopped = true
+                stopGeneration++
+                synchronized(pollLock) { running = false }
                 control.stopRequested = true
-                LiveCapBus.update { it.copy(running = false, downloading = false, paused = false) }
-                if (!downloading) stopSelf()
+                LiveCapBus.update { it.copy(running = false) }
+                // Un live en pause est livré aussi (après le téléchargement en cours).
+                if (pausedVideoId != null) {
+                    manualExecutor.execute {
+                        finalizePaused("Arrêt pendant la pause")
+                        if (!running && !downloading) stopSelf()
+                    }
+                } else if (!downloading) {
+                    stopSelf()
+                }
                 return START_NOT_STICKY
             }
             ACTION_PAUSE -> {
@@ -108,35 +127,72 @@ class LiveService : LifecycleService() {
                 return START_STICKY
             }
             ACTION_CANCEL -> {
-                // Annule uniquement le telechargement en cours (la surveillance continue)
-                control.stopRequested = true
+                // Annule uniquement le téléchargement en cours (la surveillance continue)
+                if (downloading) {
+                    cancelRequested = true
+                    control.stopRequested = true
+                } else {
+                    manualExecutor.execute {
+                        finalizePaused("Enregistrement annulé")
+                        if (!running && !downloading) stopSelf()
+                    }
+                }
                 return START_STICKY
             }
             ACTION_RESUME -> {
-                control.pauseRequested = false
                 val req = pausedRequest
-                pausedVideoId = null
-                pausedRequest = null
-                LiveCapBus.update { it.copy(paused = false) }
                 if (req != null) {
-                    manualExecutor.execute { doDownload(req) }
+                    control.pauseRequested = false
+                    clearPaused()
+                    val generation = stopGeneration
+                    manualExecutor.execute { doDownload(req, generation) }
                 }
                 return START_STICKY
             }
             ACTION_MANUAL -> {
-                startForegroundCompat(buildNotification("Téléchargement manuel…", ""))
+                if (!startForegroundCompat(buildNotification("Téléchargement manuel…", ""))) {
+                    return START_NOT_STICKY
+                }
                 val url = intent.getStringExtra(EXTRA_URL).orEmpty()
                 if (url.isNotBlank()) {
-                    manualExecutor.execute { handleManual(url) }
+                    val generation = stopGeneration
+                    manualExecutor.execute { handleManual(url, generation) }
                 }
                 return START_STICKY
             }
             else -> {
-                startForegroundCompat(buildNotification("Surveillance en cours", "Vérification des chaînes…"))
+                if (!startForegroundCompat(
+                        buildNotification("Surveillance en cours", "Vérification des chaînes…")
+                    )
+                ) {
+                    return START_NOT_STICKY
+                }
+                Store.userStopped = false
                 startPollLoopIfNeeded()
                 return START_STICKY
             }
         }
+    }
+
+    private fun clearPaused() {
+        pausedVideoId = null
+        pausedRequest = null
+        pausedStem = null
+        LiveCapBus.update { it.copy(paused = false) }
+    }
+
+    /** Livre le partiel d'un enregistrement en pause et oublie la pause. */
+    private fun finalizePaused(reason: String) {
+        val req = pausedRequest ?: return
+        val stem = pausedStem
+        clearPaused()
+        if (stem != null) {
+            Recovery.finalizeStem(
+                this, Store.downloadDir(this), stem, req.title.ifBlank { null }, null, reason
+            )
+        }
+        Store.markDone(req.videoId)
+        Recovery.release(req.videoId)
     }
 
     @RequiresApi(Build.VERSION_CODES.VANILLA_ICE_CREAM)
@@ -167,8 +223,13 @@ class LiveService : LifecycleService() {
             "Service LiveCap arrêté (téléchargement=${downloading}, pause=${pausedVideoId != null})",
             this
         )
-        running = false
-        control.stopRequested = true
+        destroyed = true
+        synchronized(pollLock) { running = false }
+        // Service détruit par Android (quota, mémoire) : on suspend au lieu
+        // d'arrêter, pour garder le .part et reprendre au prochain démarrage.
+        control.pauseRequested = true
+        manualExecutor.shutdown()
+        pausedVideoId?.let { Recovery.release(it) }
         releaseLocks()
         LiveCapBus.update { it.copy(running = false, downloading = false, paused = false) }
         super.onDestroy()
@@ -176,41 +237,67 @@ class LiveService : LifecycleService() {
 
     // ------------------------------------------------------------------ boucle de surveillance
     private fun startPollLoopIfNeeded() {
-        if (pollThread?.isAlive == true) return
-        running = true
-        LiveCapBus.update { it.copy(running = true) }
-        pollThread = Thread({
-            // Avant de relancer la surveillance : recuperer un eventuel
-            // enregistrement laisse en .part par un crash/arret force.
+        synchronized(pollLock) {
+            running = true
+            LiveCapBus.update { it.copy(running = true) }
+            // REC juste après STOP : la boucle encore vivante reprend son travail.
+            if (pollThread != null) return
+            pollThread = Thread({ pollLoop() }, "livecap-poll").apply { isDaemon = false; start() }
+        }
+    }
+
+    private fun pollLoop() {
+        // Avant de relancer la surveillance : récupérer un éventuel
+        // enregistrement laissé en .part par un crash/arrêt forcé.
+        try {
+            Recovery.recoverOrphans(this)
+        } catch (_: Exception) {
+        }
+        LiveCapBus.log("Surveillance démarrée (${Store.loadChannels().size} chaîne(s))", this)
+        while (true) {
+            synchronized(pollLock) {
+                if (!running) {
+                    pollThread = null
+                    if (!downloading && pausedVideoId == null) stopSelf()
+                    return
+                }
+            }
             try {
-                Recovery.recoverOrphans(this)
-            } catch (_: Exception) {
+                pollCycle()
+            } catch (e: Exception) {
+                LiveCapBus.log("Erreur de surveillance : ${e.message}", this)
             }
-            LiveCapBus.log("Surveillance démarrée (${Store.loadChannels().size} chaîne(s))", this)
-            while (running) {
+            val interval = Store.checkIntervalSec.coerceAtLeast(30)
+            var slept = 0
+            while (running && slept < interval) {
                 try {
-                    pollCycle()
-                } catch (e: Exception) {
-                    LiveCapBus.log("Erreur de surveillance : ${e.message}", this)
+                    Thread.sleep(1000)
+                } catch (_: InterruptedException) {
+                    break
                 }
-                val interval = Store.checkIntervalSec.coerceAtLeast(30)
-                var slept = 0
-                while (running && slept < interval) {
-                    try {
-                        Thread.sleep(1000)
-                    } catch (_: InterruptedException) {
-                        break
-                    }
-                    slept++
-                }
+                slept++
             }
-            stopSelf()
-        }, "livecap-poll").apply { isDaemon = false; start() }
+        }
+    }
+
+    private fun checkPausedLive() {
+        val req = pausedRequest ?: return
+        if (req.releaseTs <= 0) return // vidéo classique en pause : on la garde
+        val info = try {
+            YtBridge.checkLive(req.url, jsRuntimePath())
+        } catch (_: Exception) {
+            return
+        }
+        // Seule une réponse complète prouve que le direct est fini.
+        if (info.error.isBlank() && info.id == req.videoId && !info.isLive && pausedRequest === req) {
+            finalizePaused("Live terminé pendant la pause")
+        }
     }
 
     private fun pollCycle() {
-        val channels = Store.loadChannels()
-        for (ch in channels) {
+        checkPausedLive()
+        val generation = stopGeneration
+        for (ch in Store.loadChannels()) {
             if (!running) return
             val info = try {
                 YtBridge.checkLive(Store.channelLiveUrl(ch.id), jsRuntimePath())
@@ -218,37 +305,10 @@ class LiveService : LifecycleService() {
                 LiveCapBus.log("Vérification ${ch.label} impossible : ${e.message}", this)
                 LiveInfo()
             }
-            if (!info.isLive || info.id.isBlank()) {
-                if (pausedVideoId != null) {
-                    // le live en pause semble termine : on nettoie l'etat pause
-                    val still = try {
-                        YtBridge.checkLive(Store.channelLiveUrl(ch.id), jsRuntimePath()).isLive
-                    } catch (_: Exception) {
-                        false
-                    }
-                    if (!still) {
-                        pausedVideoId = null
-                        pausedRequest = null
-                        control.pauseRequested = false
-                        LiveCapBus.update { it.copy(paused = false) }
-                    }
-                }
-                continue
-            }
-            if (info.id in Store.doneIds()) {
-                if (Store.wasInterruptedRecovery(this, info.id)) {
-                    Store.unmarkDone(info.id)
-                    LiveCapBus.log(
-                        "Live ${info.id} toujours en cours après récupération d'un partiel : enregistrement relancé",
-                        this
-                    )
-                } else {
-                    continue
-                }
-            }
+            if (!info.isLive || info.id.isBlank()) continue
+            if (info.id in Store.doneIds() || pausedVideoId == info.id) continue
             val alreadyActive = synchronized(activeIds) { activeIds.contains(info.id) }
             if (alreadyActive) continue
-            if (pausedVideoId == info.id) continue
             doDownload(
                 DownloadRequest(
                     url = "https://www.youtube.com/watch?v=${info.id}",
@@ -256,7 +316,8 @@ class LiveService : LifecycleService() {
                     channelLabel = info.channel.ifBlank { ch.label },
                     releaseTs = info.releaseTs,
                     title = info.title
-                )
+                ),
+                generation
             )
         }
     }
@@ -273,79 +334,118 @@ class LiveService : LifecycleService() {
         return slug.ifBlank { "chaine" }
     }
 
-    private fun existingStem(dir: File, videoId: String): String? {
-        // Seuls les fichiers de sortie principaux comptent : pas les pistes
-        // separees (_video/_audio), les fragments -Frag, ni les .ytdl/.part.
-        val f = dir.listFiles()?.filter {
-            it.isFile() && it.name.contains(videoId) &&
-                !it.name.endsWith(".ytdl") &&
-                !it.name.contains("-Frag") &&
-                !it.name.contains("_video.") && !it.name.contains("_audio.")
-        }?.maxByOrNull { it.lastModified() } ?: return null
-        var n = f.name
-        n = Regex("-Frag.*$").replace(n, "")
-        n = n.removeSuffix(".part")
-        n = Regex("\\.f\\d+\\.(mp4|m4a)$").replace(n, "")
-        n = n.substringBeforeLast(".")
-        return n.ifBlank { null }
+    /** Stem d'un partiel existant de cette vidéo (pistes séparées comprises). */
+    private fun existingStem(dir: File, videoId: String): String? =
+        dir.listFiles()
+            ?.filter {
+                it.isFile && it.name.contains("_live_$videoId") &&
+                    !it.name.endsWith(".ytdl") && !it.name.endsWith(".tmp") &&
+                    !it.name.contains("-Frag") && Recovery.isPartialName(it.name)
+            }
+            ?.maxByOrNull { it.lastModified() }
+            ?.let { Recovery.stemOf(it.name) }
+
+    /** Nouveau nom qui n'écrase pas un fichier déjà livré pour ce même live. */
+    private fun newStem(dir: File, prefix: String, videoId: String): String {
+        val used = Store.loadHistory(this).map { it.filename } + (dir.list()?.toList() ?: emptyList())
+        var stem = "${prefix}_live_$videoId"
+        var n = 2
+        while (used.any { it.startsWith("$stem.") }) {
+            stem = "$prefix-${n}_live_$videoId"
+            n++
+        }
+        return stem
     }
 
-    private fun handleManual(rawUrl: String) {
+    private fun handleManual(rawUrl: String, generation: Int) {
         try {
             Recovery.recoverOrphans(this)
         } catch (_: Exception) {
         }
         val url = rawUrl.trim()
-        val isVideoLink = url.contains("watch?v=") || url.contains("youtu.be/")
-        if (isVideoLink) {
-            val vid = Regex("(?:v=|youtu\\.be/)([\\w-]{6,})").find(url)?.groupValues?.get(1) ?: "manuel"
-            doDownload(DownloadRequest(url, vid, "Manuel", 0, "", manual = true))
-            return
+        val vid = Regex("(?:[?&]v=|youtu\\.be/|/live/|/shorts/|/embed/)([\\w-]{11})")
+            .find(url)?.groupValues?.get(1)
+        val target = if (vid != null) {
+            "https://www.youtube.com/watch?v=$vid"
+        } else {
+            Store.channelLiveUrl(url) // lien de chaîne : on cherche son live en cours
         }
-        // Lien de chaine : on cherche son live en cours
-        val liveUrl = Store.channelLiveUrl(url)
         val info = try {
-            YtBridge.checkLive(liveUrl, jsRuntimePath())
+            YtBridge.checkLive(target, jsRuntimePath())
         } catch (_: Exception) {
             LiveInfo()
         }
-        if (info.isLive && info.id.isNotBlank()) {
+        val id = vid ?: info.id.takeIf { info.isLive && it.isNotBlank() }
+        if (id != null) {
             doDownload(
                 DownloadRequest(
-                    url = "https://www.youtube.com/watch?v=${info.id}",
-                    videoId = info.id,
+                    url = "https://www.youtube.com/watch?v=$id",
+                    videoId = id,
                     channelLabel = info.channel.ifBlank { "Manuel" },
-                    releaseTs = info.releaseTs,
+                    releaseTs = if (info.isLive) info.releaseTs else 0,
                     title = info.title,
                     manual = true
-                )
+                ),
+                generation
             )
         } else {
             LiveCapBus.log("Chaîne hors ligne pour le moment : rien à télécharger", this)
             notifyEvent(3001, "Chaîne hors ligne", "Aucun live en cours sur ce lien pour le moment.")
-            if (!running) stopSelf()
+            if (!running && !downloading && pausedVideoId == null) stopSelf()
         }
     }
 
-    private fun doDownload(req: DownloadRequest) {
-        // Un seul telechargement a la fois (surveillance et manuel partagent
-        // l'etat UI et les boutons Pause/STOP).
+    private fun doDownload(req: DownloadRequest, generation: Int) {
+        // Un seul téléchargement à la fois (surveillance et manuel partagent
+        // l'état UI et les boutons Pause/STOP).
         synchronized(downloadLock) {
-            doDownloadLocked(req)
+            // Revérifié après l'attente du verrou : STOP, service détruit,
+            // ou live déjà enregistré entre-temps.
+            if (generation != stopGeneration || destroyed) return
+            if (!req.manual && req.videoId in Store.doneIds()) return
+            synchronized(activeIds) {
+                if (!activeIds.add(req.videoId)) return
+            }
+            downloading = true
+            Recovery.claim(req.videoId)
+            try {
+                doDownloadLocked(req)
+            } catch (e: Exception) {
+                LiveCapBus.log("Erreur pendant le téléchargement : ${e.message}", this)
+            } finally {
+                finishDownload(req)
+            }
+        }
+    }
+
+    private fun finishDownload(req: DownloadRequest) {
+        downloading = false
+        cancelRequested = false
+        val paused = pausedVideoId != null
+        if (pausedVideoId != req.videoId) Recovery.release(req.videoId)
+        synchronized(activeIds) { activeIds.remove(req.videoId) }
+        releaseLocks()
+        if (destroyed) return
+        LiveCapBus.update { it.copy(downloading = false, paused = paused, speed = 0.0) }
+        when {
+            paused -> updateForeground(
+                buildNotification("En pause", pausedRequest?.channelLabel.orEmpty())
+            )
+            running -> updateForeground(
+                buildNotification("Surveillance en cours", "Vérification des chaînes…")
+            )
+            else -> stopSelf()
         }
     }
 
     private fun doDownloadLocked(req: DownloadRequest) {
-        synchronized(activeIds) {
-            if (!activeIds.add(req.videoId)) return
-        }
-        downloading = true
         control.stopRequested = false
-        if (pausedVideoId != req.videoId) control.pauseRequested = false
+        control.pauseRequested = false
+        cancelRequested = false
         acquireLocks()
         LiveCapBus.update {
             it.copy(
-                running = true, downloading = true, paused = false,
+                running = running, downloading = true, paused = false,
                 channelName = req.channelLabel, videoTitle = req.title,
                 thumbVideoId = req.videoId,
                 liveElapsedSec = if (req.releaseTs > 0) (System.currentTimeMillis() / 1000 - req.releaseTs) else 0
@@ -358,24 +458,24 @@ class LiveService : LifecycleService() {
                 "${req.channelLabel} : téléchargement lancé"
             )
         }
-        val quality = if (Store.format == "video") {
-            "vidéo ≤ ${Store.height}p"
+        val quality = if (req.format == "video") {
+            "vidéo ≤ ${req.height}p"
         } else {
-            "audio ${if (Store.audioBitrate > 0) "≤ ${Store.audioBitrate} kbps" else "auto"}"
+            "audio ${if (req.bitrate > 0) "≤ ${req.bitrate} kbps" else "auto"}"
         }
         LiveCapBus.log(
             "Live détecté : ${req.channelLabel} -> téléchargement lancé " +
-                "(${Store.format}, $quality, reprise auto=${if (!req.manual || req.releaseTs > 0) "oui" else "non"})",
+                "(${req.format}, $quality, reprise auto=${if (!req.manual || req.releaseTs > 0) "oui" else "non"})",
             this
         )
 
         val dir = Store.downloadDir(this)
         val startDt = if (req.releaseTs > 0) Date(req.releaseTs * 1000) else Date()
-        val datePrefix = SimpleDateFormat("yyyy-MM-dd_HH-mm", Locale.getDefault()).format(startDt)
+        val datePrefix = SimpleDateFormat("yyyy-MM-dd_HH-mm", Locale.US).format(startDt)
         val stem = existingStem(dir, req.videoId)
-            ?: "$datePrefix-${slugify(req.channelLabel)}_live_${req.videoId}"
+            ?: newStem(dir, "$datePrefix-${slugify(req.channelLabel)}", req.videoId)
         val outTmpl = File(dir, "$stem.%(ext)s").absolutePath
-        LiveCapBus.update { it.copy(currentFile = "$stem…", downloadedBytes = 0, totalBytes = 0, percent = 0.0, speed = 0.0) }
+        LiveCapBus.update { it.copy(currentFile = stem, downloadedBytes = 0, totalBytes = 0, percent = 0.0, speed = 0.0) }
 
         var lastNotif = 0L
         var lastHeartbeat = System.currentTimeMillis()
@@ -406,7 +506,6 @@ class LiveService : LifecycleService() {
                 }
                 if (now - lastNotif > 2000) {
                     lastNotif = now
-                    lastNotifUpdate.set(true)
                     updateForeground(
                         buildNotification(
                             "Téléchargement : ${req.channelLabel}",
@@ -431,8 +530,8 @@ class LiveService : LifecycleService() {
         val liveExpected = !req.manual || req.releaseTs > 0
         val rawResult = try {
             YtBridge.download(
-                req.url, outTmpl, Store.height, Store.format, control, reporter,
-                jsRuntimePath(), Store.audioBitrate, liveExpected
+                req.url, outTmpl, req.height, req.format, control, reporter,
+                jsRuntimePath(), req.bitrate, liveExpected
             )
         } catch (e: Exception) {
             DownloadResult(status = "error", error = e.message ?: "erreur inconnue", stopReason = "exception")
@@ -487,13 +586,13 @@ class LiveService : LifecycleService() {
             "done" -> {
                 val finalFile = locateFinal(dir, stem, result.filename)
                 if (finalFile != null) {
-                    val uri = copyToDownloads(finalFile, Store.format)
+                    val uri = copyToDownloads(finalFile, req.format)
                     val realDuration = result.durationSec ?: Recovery.mediaDurationSec(finalFile)
                     Store.appendHistory(
                         this,
                         HistoryRecord(
                             filename = finalFile.name,
-                            kind = Store.format,
+                            kind = req.format,
                             size = finalFile.length(),
                             durationSec = realDuration,
                             finishedAt = System.currentTimeMillis(),
@@ -502,7 +601,7 @@ class LiveService : LifecycleService() {
                         )
                     )
                     Store.markDone(req.videoId)
-                    if (Store.cleanup) cleanupTemps(dir, req.videoId, finalFile)
+                    if (Store.cleanup) cleanupTemps(dir, stem, finalFile)
                     LiveCapBus.log(
                         "Téléchargement terminé : ${finalFile.name} " +
                             "(${formatSize(finalFile.length())}, durée " +
@@ -517,15 +616,21 @@ class LiveService : LifecycleService() {
                 }
             }
             "paused" -> {
-                pausedVideoId = req.videoId
+                // Service détruit : le partiel reste sur disque pour la reprise.
+                if (destroyed) return
+                // Une seule pause à la fois : on livre l'ancienne.
+                if (pausedRequest != null && pausedVideoId != req.videoId) {
+                    finalizePaused("Ancienne pause finalisée")
+                }
+                pausedStem = stem
                 pausedRequest = req
+                pausedVideoId = req.videoId
                 LiveCapBus.update { it.copy(downloading = false, paused = true) }
                 LiveCapBus.log(
                     "Téléchargement mis en pause : ${req.videoId} (reprise possible ; " +
                         "partiel=${fileSummary(result.audioFilename.ifBlank { result.filename })})",
                     this
                 )
-                updateForeground(buildNotification("En pause", req.channelLabel))
             }
             "stopped" -> {
                 // Arret manuel : on finalise le fichier partiel (live
@@ -537,6 +642,8 @@ class LiveService : LifecycleService() {
                 ) {
                     LiveCapBus.log("Téléchargement arrêté : fichier partiel conservé", this)
                 }
+                // « Annuler » : ne pas relancer ce live au cycle suivant.
+                if (cancelRequested) Store.markDone(req.videoId)
             }
             else -> {
                 // Erreur en cours de live (flux termine, reseau coupe, service
@@ -567,21 +674,7 @@ class LiveService : LifecycleService() {
             }
         }
 
-        downloading = false
-        LiveCapBus.update {
-            it.copy(
-                downloading = false,
-                percent = if (result.status == "done") 100.0 else it.percent,
-                speed = 0.0
-            )
-        }
-        if (running) {
-            updateForeground(buildNotification("Surveillance en cours", "Vérification des chaînes…"))
-        } else if (req.manual) {
-            stopSelf()
-        }
-        releaseLocks()
-        synchronized(activeIds) { activeIds.remove(req.videoId) }
+        if (result.status == "done") LiveCapBus.update { it.copy(percent = 100.0) }
     }
 
     private fun formatSize(bytes: Long): String =
@@ -651,9 +744,10 @@ class LiveService : LifecycleService() {
         }?.maxByOrNull { it.lastModified() }
     }
 
-    private fun cleanupTemps(dir: File, videoId: String, finalFile: File) {
+    private fun cleanupTemps(dir: File, stem: String, finalFile: File) {
         dir.listFiles()?.forEach { f ->
-            if (f.isFile && f.name.contains(videoId) && f.absolutePath != finalFile.absolutePath) {
+            if (f.isFile && (f.name.startsWith("$stem.") || f.name.startsWith("${stem}_")) &&
+                f.absolutePath != finalFile.absolutePath) {
                 try { f.delete() } catch (_: Exception) {
                 }
             }
@@ -784,16 +878,19 @@ class LiveService : LifecycleService() {
         return builder.build()
     }
 
-    private fun startForegroundCompat(notification: Notification) {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+    /** false si Android refuse (quota dataSync épuisé, démarrage au boot...). */
+    private fun startForegroundCompat(notification: Notification): Boolean =
+        try {
             ServiceCompat.startForeground(
                 this, FG_ID, notification,
                 ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
             )
-        } else {
-            startForeground(FG_ID, notification)
+            true
+        } catch (e: Exception) {
+            LiveCapBus.log("Android refuse le service en arrière-plan : ${e.message}. Ouvre LiveCap.", this)
+            stopSelf()
+            false
         }
-    }
 
     private fun updateForeground(notification: Notification) {
         try {
@@ -830,6 +927,7 @@ class BootReceiver : android.content.BroadcastReceiver() {
         ) return
         Store.init(context)
         if (!Store.autoWatch) return
+        Store.userStopped = false
         try {
             ContextCompat.startForegroundService(context, LiveService.startIntent(context))
         } catch (_: Exception) {
@@ -849,7 +947,7 @@ class LiveCheckWorker(appContext: Context, params: androidx.work.WorkerParameter
 
     override suspend fun doWork(): Result {
         Store.init(applicationContext)
-        if (!Store.autoWatch) return Result.success()
+        if (!Store.autoWatch || Store.userStopped) return Result.success()
         return try {
             ContextCompat.startForegroundService(applicationContext, LiveService.startIntent(applicationContext))
             Result.success()

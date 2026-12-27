@@ -138,6 +138,11 @@ object Store {
         get() = prefs.getBoolean("cleanup", true)
         set(v) = prefs.edit().putBoolean("cleanup", v).apply()
 
+    /** STOP volontaire : le contrôle périodique ne doit pas relancer la surveillance. */
+    var userStopped: Boolean
+        get() = prefs.getBoolean("user_stopped", false)
+        set(v) = prefs.edit().putBoolean("user_stopped", v).apply()
+
     // ------------------------------------------------------------ chaines
     fun loadChannels(): MutableList<Channel> {
         val raw = prefs.getString("channels_json", null) ?: return mutableListOf()
@@ -160,11 +165,13 @@ object Store {
     }
 
     fun channelLiveUrl(raw: String): String {
-        val v = raw.trim()
+        var v = raw.trim().substringBefore('?').substringBefore('#').trimEnd('/')
+        if (Regex("^(www\\.|m\\.)?youtube\\.com/.*").matches(v)) v = "https://$v"
+        v = v.replace(Regex("/(live|streams|videos|shorts|featured|playlists|about)$"), "")
         return when {
-            v.startsWith("http") -> if (v.trimEnd('/').endsWith("/live")) v else v.trimEnd('/') + "/live"
+            v.startsWith("http") -> "$v/live"
             v.startsWith("@") -> "https://www.youtube.com/$v/live"
-            v.startsWith("UC") -> "https://www.youtube.com/channel/$v/live"
+            v.startsWith("UC") && v.length == 24 -> "https://www.youtube.com/channel/$v/live"
             else -> "https://www.youtube.com/@$v/live"
         }
     }
@@ -182,17 +189,6 @@ object Store {
         val s = doneIds()
         if (s.remove(id)) prefs.edit().putStringSet("done_ids", s).apply()
     }
-
-    /**
-     * Un enregistrement interrompu a pu etre finalise en "sauvetage" par
-     * Recovery (titre vide) alors que le live etait encore en cours. Dans ce
-     * cas l'id ne doit pas rester dans done_ids : le live doit pouvoir etre
-     * detecte/relance au cycle suivant.
-     */
-    fun wasInterruptedRecovery(context: Context, videoId: String): Boolean =
-        loadHistory(context).any {
-            it.filename.contains("_live_$videoId") && it.title.isNullOrBlank()
-        }
 
     // ------------------------------------------------------------ historique
     private fun historyFile(context: Context): File = File(context.filesDir, "history.json")
@@ -222,49 +218,17 @@ object Store {
         return out.sortedByDescending { it.finishedAt }
     }
 
+    @Synchronized
     fun appendHistory(context: Context, record: HistoryRecord) {
-        try {
-            val list = loadHistory(context).toMutableList()
-            list.add(0, record)
-            val arr = JSONArray()
-            list.forEach { r ->
-                arr.put(
-                    JSONObject()
-                        .put("filename", r.filename)
-                        .put("kind", r.kind)
-                        .put("size", r.size)
-                        .put("duration", r.durationSec ?: JSONObject.NULL)
-                        .put("finishedAt", r.finishedAt)
-                        .put("downloadsUri", r.downloadsUri ?: JSONObject.NULL)
-                        .put("title", r.title ?: "")
-                )
-            }
-            historyFile(context).writeText(arr.toString())
-        } catch (_: Exception) {
-        }
+        saveHistory(context, listOf(record) + loadHistory(context))
     }
 
+    @Synchronized
     fun removeHistory(context: Context, filename: String) {
-        try {
-            val list = loadHistory(context).filter { it.filename != filename }
-            val arr = JSONArray()
-            list.forEach { r ->
-                arr.put(
-                    JSONObject()
-                        .put("filename", r.filename)
-                        .put("kind", r.kind)
-                        .put("size", r.size)
-                        .put("duration", r.durationSec ?: JSONObject.NULL)
-                        .put("finishedAt", r.finishedAt)
-                        .put("downloadsUri", r.downloadsUri ?: JSONObject.NULL)
-                        .put("title", r.title ?: "")
-                )
-            }
-            historyFile(context).writeText(arr.toString())
-        } catch (_: Exception) {
-        }
+        saveHistory(context, loadHistory(context).filter { it.filename != filename })
     }
 
+    @Synchronized
     fun saveHistory(context: Context, records: List<HistoryRecord>) {
         try {
             val arr = JSONArray()
@@ -280,7 +244,10 @@ object Store {
                         .put("title", r.title ?: "")
                 )
             }
-            historyFile(context).writeText(arr.toString())
+            // Fichier temporaire puis renommage : un crash ne vide pas l'historique.
+            val tmp = File(context.filesDir, "history.json.tmp")
+            tmp.writeText(arr.toString())
+            if (!tmp.renameTo(historyFile(context))) historyFile(context).writeText(arr.toString())
         } catch (_: Exception) {
         }
     }

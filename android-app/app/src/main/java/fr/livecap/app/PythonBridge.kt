@@ -51,24 +51,23 @@ class ProgressReporter(
     }
 }
 
-/** Tous les appels Python sont serialises sur un seul verrou. */
+/**
+ * Pas de verrou global : un téléchargement dure des heures et bloquerait toutes
+ * les autres vérifications. Chaque appel crée son propre YoutubeDL.
+ */
 object YtBridge {
-    private val lock = Any()
-
     fun checkLive(url: String, jsRuntimePath: String = ""): LiveInfo {
-        synchronized(lock) {
-            val raw = Python.getInstance().getModule("yt")
-                .callAttr("check_live", url, jsRuntimePath).toString()
-            val o = JSONObject(raw)
-            return LiveInfo(
-                isLive = o.optBoolean("is_live"),
-                id = o.optString("id"),
-                channel = o.optString("channel"),
-                releaseTs = o.optLong("release_ts"),
-                title = o.optString("title"),
-                error = o.optString("error")
-            )
-        }
+        val raw = Python.getInstance().getModule("yt")
+            .callAttr("check_live", url, jsRuntimePath).toString()
+        val o = JSONObject(raw)
+        return LiveInfo(
+            isLive = o.optBoolean("is_live"),
+            id = o.optString("id"),
+            channel = o.optString("channel"),
+            releaseTs = o.optLong("release_ts"),
+            title = o.optString("title"),
+            error = o.optString("error")
+        )
     }
 
     fun download(
@@ -82,28 +81,26 @@ object YtBridge {
         bitrate: Int = 0,
         liveExpected: Boolean = false
     ): DownloadResult {
-        synchronized(lock) {
-            val raw = Python.getInstance().getModule("yt")
-                .callAttr(
-                    "download", url, outTmpl, height, mode, reporter, control,
-                    jsRuntimePath, bitrate, liveExpected
-                )
-                .toString()
-            val o = JSONObject(raw)
-            return DownloadResult(
-                status = o.optString("status", "error"),
-                filename = o.optString("filename"),
-                videoFilename = o.optString("video_filename"),
-                audioFilename = o.optString("audio_filename"),
-                durationSec = if (o.has("duration") && !o.isNull("duration")) o.optLong("duration") else null,
-                title = o.optString("title"),
-                error = o.optString("error"),
-                stopReason = o.optString("stop_reason"),
-                logTail = o.optString("log_tail"),
-                attempts = o.optInt("attempts"),
-                videoFragments = o.optLong("video_fragments"),
-                audioFragments = o.optLong("audio_fragments")
+        val raw = Python.getInstance().getModule("yt")
+            .callAttr(
+                "download", url, outTmpl, height, mode, reporter, control,
+                jsRuntimePath, bitrate, liveExpected
             )
-        }
+            .toString()
+        val o = JSONObject(raw)
+        return DownloadResult(
+            status = o.optString("status", "error"),
+            filename = o.optString("filename"),
+            videoFilename = o.optString("video_filename"),
+            audioFilename = o.optString("audio_filename"),
+            durationSec = if (o.has("duration") && !o.isNull("duration")) o.optLong("duration") else null,
+            title = o.optString("title"),
+            error = o.optString("error"),
+            stopReason = o.optString("stop_reason"),
+            logTail = o.optString("log_tail"),
+            attempts = o.optInt("attempts"),
+            videoFragments = o.optLong("video_fragments"),
+            audioFragments = o.optLong("audio_fragments")
+        )
     }
 }
