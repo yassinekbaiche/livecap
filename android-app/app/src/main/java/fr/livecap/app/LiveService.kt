@@ -12,7 +12,6 @@ import android.net.NetworkCapabilities
 import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.PowerManager
-import android.provider.MediaStore
 import androidx.annotation.RequiresApi
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
@@ -54,6 +53,7 @@ class LiveService : LifecycleService() {
         const val ACTION_CANCEL = "fr.livecap.app.CANCEL_DOWNLOAD"
         const val EXTRA_URL = "url"
         private const val FG_ID = 1001
+        private const val MIN_FREE_BYTES = 1L * 1024 * 1024 * 1024
 
         fun startIntent(context: Context): Intent =
             Intent(context, LiveService::class.java).setAction(ACTION_START)
@@ -142,6 +142,7 @@ class LiveService : LifecycleService() {
             ACTION_RESUME -> {
                 val req = pausedRequest
                 if (req != null) {
+                    if (!hasFreeSpace()) return START_STICKY
                     control.pauseRequested = false
                     clearPaused()
                     val generation = stopGeneration
@@ -403,6 +404,10 @@ class LiveService : LifecycleService() {
             // ou live déjà enregistré entre-temps.
             if (generation != stopGeneration || destroyed) return
             if (!req.manual && req.videoId in Store.doneIds()) return
+            if (!hasFreeSpace()) {
+                if (!running && pausedVideoId == null) stopSelf()
+                return
+            }
             synchronized(activeIds) {
                 if (!activeIds.add(req.videoId)) return
             }
@@ -586,7 +591,7 @@ class LiveService : LifecycleService() {
             "done" -> {
                 val finalFile = locateFinal(dir, stem, result.filename)
                 if (finalFile != null) {
-                    val uri = copyToDownloads(finalFile, req.format)
+                    val uri = PublicDownloads.copy(this, finalFile, req.format)
                     val realDuration = result.durationSec ?: Recovery.mediaDurationSec(finalFile)
                     Store.appendHistory(
                         this,
@@ -611,6 +616,15 @@ class LiveService : LifecycleService() {
                         this
                     )
                     notifyEvent(req.videoId.hashCode() + 1, "Téléchargement prêt", finalFile.name)
+                    // Copie publique vérifiée (URI non nulle, taille identique) +
+                    // historique écrit : suppression de la copie interne en dernier
+                    // (le journal ci-dessus lit encore la taille du fichier).
+                    if (uri != null) {
+                        try {
+                            finalFile.delete()
+                        } catch (_: Exception) {
+                        }
+                    }
                 } else {
                     LiveCapBus.log("Fichier introuvable après téléchargement (${result.filename})", this)
                 }
@@ -675,6 +689,21 @@ class LiveService : LifecycleService() {
         }
 
         if (result.status == "done") LiveCapBus.update { it.copy(percent = 100.0) }
+    }
+
+    private fun hasFreeSpace(): Boolean {
+        val free = Store.downloadDir(this).usableSpace
+        if (free >= MIN_FREE_BYTES) return true
+        LiveCapBus.log(
+            "Stockage insuffisant (${formatSize(free)} libre, au moins 1 Go requis) : téléchargement non démarré",
+            this
+        )
+        notifyEvent(
+            4001,
+            "Stockage insuffisant",
+            "Il faut au moins 1 Go libre pour enregistrer un live (${formatSize(free)} disponible)."
+        )
+        return false
     }
 
     private fun formatSize(bytes: Long): String =
@@ -751,51 +780,6 @@ class LiveService : LifecycleService() {
                 try { f.delete() } catch (_: Exception) {
                 }
             }
-        }
-    }
-
-    private fun copyToDownloads(file: File, mode: String): String? {
-        try {
-            val resolver = contentResolver
-            val isVideo = mode == "video"
-            val collection = MediaStore.Downloads.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
-            val values = android.content.ContentValues().apply {
-                put(MediaStore.MediaColumns.DISPLAY_NAME, file.name)
-                put(
-                    MediaStore.MediaColumns.MIME_TYPE,
-                    when {
-                        isVideo -> "video/mp4"
-                        file.extension.equals("mp3", true) -> "audio/mpeg"
-                        else -> "audio/mp4"
-                    }
-                )
-                put(MediaStore.MediaColumns.RELATIVE_PATH, "Download/LiveCap/")
-                put(MediaStore.MediaColumns.IS_PENDING, 1)
-            }
-            val uri = resolver.insert(collection, values)
-            if (uri == null) {
-                LiveCapBus.log("Copie Téléchargements impossible : insertion MediaStore refusée", this)
-                return null
-            }
-            try {
-                val out = resolver.openOutputStream(uri)
-                    ?: throw IllegalStateException("flux de sortie nul")
-                out.use { os -> file.inputStream().use { it.copyTo(os) } }
-                val done = android.content.ContentValues().apply {
-                    put(MediaStore.MediaColumns.IS_PENDING, 0)
-                }
-                resolver.update(uri, done, null, null)
-                return uri.toString()
-            } catch (e: Exception) {
-                try {
-                    resolver.delete(uri, null, null)
-                } catch (_: Exception) {
-                }
-                throw e
-            }
-        } catch (e: Exception) {
-            LiveCapBus.log("Copie vers Téléchargements impossible : ${e.message} (fichier conservé dans le dossier de l'app)", this)
-            return null
         }
     }
 
@@ -881,10 +865,14 @@ class LiveService : LifecycleService() {
     /** false si Android refuse (quota dataSync épuisé, démarrage au boot...). */
     private fun startForegroundCompat(notification: Notification): Boolean =
         try {
-            ServiceCompat.startForeground(
-                this, FG_ID, notification,
+            // Android 14+ : specialUse (déclaré dans le manifest) pour éviter
+            // la limite des 6 h du type dataSync sur Android 15.
+            val type = if (Build.VERSION.SDK_INT >= 34) {
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
+            } else {
                 ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
-            )
+            }
+            ServiceCompat.startForeground(this, FG_ID, notification, type)
             true
         } catch (e: Exception) {
             LiveCapBus.log("Android refuse le service en arrière-plan : ${e.message}. Ouvre LiveCap.", this)
@@ -926,7 +914,7 @@ class BootReceiver : android.content.BroadcastReceiver() {
             action != "android.intent.action.QUICKBOOT_POWERON"
         ) return
         Store.init(context)
-        if (!Store.autoWatch) return
+        if (!Store.autoWatch || Store.loadChannels().isEmpty()) return
         Store.userStopped = false
         try {
             ContextCompat.startForegroundService(context, LiveService.startIntent(context))
@@ -947,7 +935,7 @@ class LiveCheckWorker(appContext: Context, params: androidx.work.WorkerParameter
 
     override suspend fun doWork(): Result {
         Store.init(applicationContext)
-        if (!Store.autoWatch || Store.userStopped) return Result.success()
+        if (!Store.autoWatch || Store.userStopped || Store.loadChannels().isEmpty()) return Result.success()
         return try {
             ContextCompat.startForegroundService(applicationContext, LiveService.startIntent(applicationContext))
             Result.success()

@@ -136,7 +136,9 @@ class MainActivity : ComponentActivity() {
         enableEdgeToEdge()
         Store.init(this)
         if (savedInstanceState == null) readSharedUrl(intent)
-        if (savedInstanceState == null && Store.autoWatch && Store.loadChannels().isNotEmpty()) {
+        if ((savedInstanceState == null || !Store.userStopped) &&
+            Store.autoWatch && Store.loadChannels().isNotEmpty()
+        ) {
             try {
                 ContextCompat.startForegroundService(this, LiveService.startIntent(this))
             } catch (e: Exception) {
@@ -758,51 +760,6 @@ private fun openPublicDownloads(context: Context) {
     }
 }
 
-private fun copyFileToDownloads(context: Context, file: File, kind: String): String? {
-    try {
-        val resolver = context.contentResolver
-        val values = android.content.ContentValues().apply {
-            put(MediaStore.MediaColumns.DISPLAY_NAME, file.name)
-            put(
-                MediaStore.MediaColumns.MIME_TYPE,
-                when {
-                    kind == "video" -> "video/mp4"
-                    file.extension.equals("mp3", true) -> "audio/mpeg"
-                    else -> "audio/mp4"
-                }
-            )
-            put(MediaStore.MediaColumns.RELATIVE_PATH, "Download/LiveCap/")
-            put(MediaStore.MediaColumns.IS_PENDING, 1)
-        }
-        val uri = resolver.insert(
-            MediaStore.Downloads.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY), values
-        )
-        if (uri == null) {
-            LiveCapBus.log("Copie Téléchargements impossible : insertion MediaStore refusée", context)
-            return null
-        }
-        try {
-            val out = resolver.openOutputStream(uri)
-                ?: throw IllegalStateException("flux de sortie nul")
-            out.use { os -> file.inputStream().use { it.copyTo(os) } }
-            val done = android.content.ContentValues().apply {
-                put(MediaStore.MediaColumns.IS_PENDING, 0)
-            }
-            resolver.update(uri, done, null, null)
-            return uri.toString()
-        } catch (e: Exception) {
-            try {
-                resolver.delete(uri, null, null)
-            } catch (_: Exception) {
-            }
-            throw e
-        }
-    } catch (e: Exception) {
-        LiveCapBus.log("Copie Téléchargements impossible : ${e.message}", context)
-        return null
-    }
-}
-
 /** Recopie dans Téléchargements/LiveCap les anciens fichiers restés dans le dossier de l'app. */
 private fun migrateOldFiles(context: Context) {
     val updated = Store.loadHistory(context).toMutableList()
@@ -811,12 +768,18 @@ private fun migrateOldFiles(context: Context) {
         if (rec.downloadsUri != null) continue
         val f = File(Store.downloadDir(context), rec.filename)
         if (!f.exists()) continue
-        val uri = copyFileToDownloads(context, f, rec.kind) ?: continue
+        val uri = PublicDownloads.copy(context, f, rec.kind) ?: continue
         // Sauvegarde immediate apres chaque copie : un crash ne provoque pas
         // de doublon public au prochain lancement.
         updated[i] = rec.copy(downloadsUri = uri)
         Store.saveHistory(context, updated)
         LiveCapBus.log("Ancien fichier copié dans Téléchargements/LiveCap : ${rec.filename}", context)
+        // Copie publique vérifiée + historique enregistré : la copie interne
+        // n'est retirée qu'à la fin.
+        try {
+            f.delete()
+        } catch (_: Exception) {
+        }
     }
 }
 

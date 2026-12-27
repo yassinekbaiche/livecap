@@ -59,6 +59,12 @@ def _base_opts(js_runtime_path="", logger=None):
     return opts
 
 
+def _is_no_space_error(message):
+    """Ecriture impossible faute d'espace : inutile de reessayer."""
+    text = str(message or "").lower()
+    return "no space left on device" in text or "enospc" in text
+
+
 def _check_control(control):
     if control is None:
         return
@@ -609,6 +615,14 @@ def _run_audio(url, outtmpl, bitrate, js_runtime_path, reporter, control,
             except Exception as e:
                 last_err = str(e)[:400]
                 logger.error(f"Extraction audio echouee : {last_err}")
+                if _is_no_space_error(last_err):
+                    return json.dumps(dict(
+                        _result_common(guard, loggers),
+                        status="error",
+                        error=last_err,
+                        stop_reason="no_space",
+                        filename=_find_main(base),
+                    ))
                 action = guard.after_failure()
                 if action == "fail":
                     return json.dumps(dict(
@@ -684,8 +698,18 @@ def _run_audio(url, outtmpl, bitrate, js_runtime_path, reporter, control,
             continue
 
         # Echec : on regarde si le live continue pour reprendre.
-        action = guard.after_failure()
         partial = _find_main(base)
+        if _is_no_space_error(last_err):
+            return json.dumps(dict(
+                _result_common(guard, loggers),
+                status="error",
+                error=last_err or "No space left on device",
+                stop_reason="no_space",
+                filename=partial,
+                audio_filename=partial,
+                audio_fragments=state["audio_frag"],
+            ))
+        action = guard.after_failure()
         if action == "fail":
             return json.dumps(dict(
                 _result_common(guard, loggers),
@@ -786,6 +810,13 @@ def _run_video(url, outtmpl, height, bitrate, js_runtime_path, reporter, control
         except Exception as e:
             err = str(e)[:400]
             extract_logger.error(f"Extraction video echouee : {err}")
+            if _is_no_space_error(err):
+                return json.dumps(dict(
+                    _result_common(extract_guard, loggers),
+                    status="error",
+                    error=err,
+                    stop_reason="no_space",
+                ))
             action = extract_guard.after_failure()
             if action == "fail":
                 return json.dumps(dict(
@@ -871,6 +902,11 @@ def _run_video(url, outtmpl, height, bitrate, js_runtime_path, reporter, control
                     )
                     continue
 
+                if _is_no_space_error(last_err):
+                    aborts[part] = "error"
+                    err_msgs[part] = last_err or "No space left on device"
+                    files[part] = _find_track(base, part)
+                    return
                 action = guard.after_failure()
                 if action == "fail":
                     aborts[part] = "error"

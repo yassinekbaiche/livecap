@@ -1,9 +1,7 @@
 package fr.livecap.app
 
-import android.content.ContentValues
 import android.content.Context
 import android.media.MediaMetadataRetriever
-import android.provider.MediaStore
 import java.io.File
 import java.util.concurrent.ConcurrentHashMap
 
@@ -195,7 +193,7 @@ object Recovery {
         if (!f.exists() || f.length() == 0L) return false
 
         val realDuration = durationSec ?: mediaDurationSec(f)
-        val uri = copyToDownloads(context, f, kind)
+        val uri = PublicDownloads.copy(context, f, kind)
         Store.appendHistory(
             context,
             HistoryRecord(
@@ -226,6 +224,16 @@ object Recovery {
                 }
             }
         }
+
+        // Copie publique vérifiée (URI non nulle, taille identique) + historique
+        // écrit : suppression de la copie interne en dernier (le journal
+        // ci-dessus lit encore la taille du fichier).
+        if (uri != null) {
+            try {
+                f.delete()
+            } catch (_: Exception) {
+            }
+        }
         return true
     }
 
@@ -243,45 +251,4 @@ object Recovery {
         }
     }
 
-    private fun copyToDownloads(context: Context, file: File, kind: String): String? {
-        try {
-            val resolver = context.contentResolver
-            val values = ContentValues().apply {
-                put(MediaStore.MediaColumns.DISPLAY_NAME, file.name)
-                put(
-                    MediaStore.MediaColumns.MIME_TYPE,
-                    when {
-                        kind == "video" -> "video/mp4"
-                        file.extension.equals("mp3", true) -> "audio/mpeg"
-                        else -> "audio/mp4"
-                    }
-                )
-                put(MediaStore.MediaColumns.RELATIVE_PATH, "Download/LiveCap/")
-                put(MediaStore.MediaColumns.IS_PENDING, 1)
-            }
-            val uri = resolver.insert(
-                MediaStore.Downloads.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY), values
-            ) ?: return null
-            try {
-                val out = resolver.openOutputStream(uri)
-                    ?: throw IllegalStateException("flux de sortie nul")
-                out.use { os -> file.inputStream().use { it.copyTo(os) } }
-                val done = ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) }
-                resolver.update(uri, done, null, null)
-                return uri.toString()
-            } catch (e: Exception) {
-                try {
-                    resolver.delete(uri, null, null)
-                } catch (_: Exception) {
-                }
-                throw e
-            }
-        } catch (e: Exception) {
-            LiveCapBus.log(
-                "Copie vers Téléchargements impossible : ${e.message} (fichier conservé dans le dossier de l'app)",
-                context
-            )
-            return null
-        }
-    }
 }
