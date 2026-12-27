@@ -70,6 +70,16 @@ internal object PublicDownloads {
         }
     }
 
+    /** Taille de la copie publique désignée par l'URI, ou -1 si absente. */
+    fun publicSizeOf(context: Context, uriString: String?): Long {
+        if (uriString.isNullOrBlank()) return -1L
+        return try {
+            sizeOf(context.contentResolver, Uri.parse(uriString))
+        } catch (_: Exception) {
+            -1L
+        }
+    }
+
     private fun sizeOf(resolver: ContentResolver, uri: Uri): Long {
         try {
             resolver.query(

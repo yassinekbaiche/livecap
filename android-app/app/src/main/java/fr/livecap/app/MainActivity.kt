@@ -765,8 +765,25 @@ private fun migrateOldFiles(context: Context) {
     val updated = Store.loadHistory(context).toMutableList()
     for (i in updated.indices) {
         val rec = updated[i]
-        if (rec.downloadsUri != null) continue
         val f = File(Store.downloadDir(context), rec.filename)
+        if (rec.downloadsUri != null) {
+            // Ancien enregistrement déjà copié : retirer la copie interne
+            // restante seulement si la copie publique existe avec la même taille.
+            if (f.exists() &&
+                PublicDownloads.publicSizeOf(context, rec.downloadsUri) == f.length()
+            ) {
+                try {
+                    if (f.delete()) {
+                        LiveCapBus.log(
+                            "Ancienne copie interne supprimée (copie publique identique) : ${rec.filename}",
+                            context
+                        )
+                    }
+                } catch (_: Exception) {
+                }
+            }
+            continue
+        }
         if (!f.exists()) continue
         val uri = PublicDownloads.copy(context, f, rec.kind) ?: continue
         // Sauvegarde immediate apres chaque copie : un crash ne provoque pas

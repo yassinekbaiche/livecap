@@ -54,6 +54,7 @@ class LiveService : LifecycleService() {
         const val EXTRA_URL = "url"
         private const val FG_ID = 1001
         private const val MIN_FREE_BYTES = 1L * 1024 * 1024 * 1024
+        private const val STORAGE_ALERT_ID = 4001
 
         fun startIntent(context: Context): Intent =
             Intent(context, LiveService::class.java).setAction(ACTION_START)
@@ -671,11 +672,20 @@ class LiveService : LifecycleService() {
                 if (salvaged) {
                     notifyEvent(req.videoId.hashCode() + 1, "Téléchargement prêt", "$stem (enregistrement interrompu)")
                 } else {
-                    if (Recovery.hasPartial(dir, stem)) {
+                    val spaceMissing = lacksSpaceForMergeRetry(dir, stem, result.error)
+                    if (Recovery.hasPartial(dir, stem) && !spaceMissing) {
                         // Fichiers presents mais finalisation impossible
                         // (ex. remux rate) : on empeche un nouvel essai de les
                         // ecraser et on les garde dans le dossier de l'app.
                         Store.markDone(req.videoId)
+                    } else if (spaceMissing) {
+                        // Pas assez de place pour la fusion/le remux : ne pas
+                        // marquer comme terminé pour pouvoir réessayer.
+                        LiveCapBus.log(
+                            "Finalisation de ${req.videoId} reportée (espace insuffisant) : " +
+                                "nouvel essai au prochain cycle",
+                            this
+                        )
                     }
                     LiveCapBus.log(
                         "Échec téléchargement ${req.videoId} " +
@@ -691,6 +701,14 @@ class LiveService : LifecycleService() {
         if (result.status == "done") LiveCapBus.update { it.copy(percent = 100.0) }
     }
 
+    private fun lacksSpaceForMergeRetry(dir: File, stem: String, error: String): Boolean {
+        if (error.contains("No space left", ignoreCase = true)) return true
+        val tracksSize = dir.listFiles()
+            ?.filter { it.isFile && it.name.startsWith("${stem}_") }
+            ?.sumOf { it.length() } ?: 0L
+        return tracksSize > 0 && dir.usableSpace < tracksSize * 2
+    }
+
     private fun hasFreeSpace(): Boolean {
         val free = Store.downloadDir(this).usableSpace
         if (free >= MIN_FREE_BYTES) return true
@@ -699,7 +717,7 @@ class LiveService : LifecycleService() {
             this
         )
         notifyEvent(
-            4001,
+            STORAGE_ALERT_ID,
             "Stockage insuffisant",
             "Il faut au moins 1 Go libre pour enregistrer un live (${formatSize(free)} disponible)."
         )
@@ -890,7 +908,7 @@ class LiveService : LifecycleService() {
     private fun notifyEvent(id: Int, title: String, text: String) {
         if (!Store.liveNotify) return
         try {
-            val n = NotificationCompat.Builder(this, "events")
+            val builder = NotificationCompat.Builder(this, "events")
                 .setSmallIcon(R.drawable.ic_stat_livecap)
                 .setContentTitle(title)
                 .setContentText(text)
@@ -898,8 +916,8 @@ class LiveService : LifecycleService() {
                 .setPriority(NotificationCompat.PRIORITY_DEFAULT)
                 .setContentIntent(openAppIntent())
                 .setAutoCancel(true)
-                .build()
-            NotificationManagerCompat.from(this).notify(id, n)
+            if (id == STORAGE_ALERT_ID) builder.setOnlyAlertOnce(true)
+            NotificationManagerCompat.from(this).notify(id, builder.build())
         } catch (_: Exception) {
         }
     }
